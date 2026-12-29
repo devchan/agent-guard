@@ -9,8 +9,9 @@ control/.venv/
 .pytest_cache/
 .ruff_cache/
 
-# Runtime / Logs / Env
+# Runtime / Logs / Env / IDE
 .env
+.idea/
 audit-data/
 *.jsonl
 reports/*.json
