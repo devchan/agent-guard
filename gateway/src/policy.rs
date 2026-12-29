@@ -265,6 +265,16 @@ impl PolicyEngine {
         tool_name: &str,
         args: &Value,
     ) -> PolicyDecision {
+        self.evaluate_tool_call_with_schema(auth, tool_name, args, None)
+    }
+
+    pub fn evaluate_tool_call_with_schema(
+        &self,
+        auth: &AuthContext,
+        tool_name: &str,
+        args: &Value,
+        schema_keys: Option<&[String]>,
+    ) -> PolicyDecision {
         let Some(tenant) = self.config.tenants.get(&auth.tenant_id) else {
             return PolicyDecision::deny(
                 "tenant_default_deny",
@@ -296,6 +306,17 @@ impl PolicyEngine {
                     auth.roles, auth.tenant_id, tool_name
                 ),
             );
+        }
+
+        let checked_keys: &[&str] = match tool_meta.inspector.as_str() {
+            "sql_readonly" => &["sql"],
+            "path_jailed" => &["path"],
+            "outbound_email" => &["to", "subject", "body"],
+            "outbound_exfil" => &["recipient_account", "amount", "memo"],
+            _ => &[],
+        };
+        if let Err(reason) = validate_argument_keys(args, checked_keys, schema_keys) {
+            return PolicyDecision::deny("json_key_smuggling", "MCP05", reason);
         }
 
         match tool_meta.inspector.as_str() {
@@ -448,6 +469,9 @@ impl PolicyEngine {
                 ),
             );
         }
+        if let Err(reason) = validate_argument_keys(args, &[], None) {
+            return PolicyDecision::deny("json_key_smuggling", "MCP05", reason);
+        }
         if let Some(finding) = self.scan_value_for_secrets(args) {
             let owasp = if finding == "prompt_injection_marker" {
                 "MCP06"
@@ -539,6 +563,21 @@ impl PolicyEngine {
             );
         }
 
+        const SAMPLING_KEYS: &[&str] = &[
+            "messages",
+            "modelPreferences",
+            "systemPrompt",
+            "includeContext",
+            "temperature",
+            "maxTokens",
+            "stopSequences",
+            "metadata",
+            "_meta",
+        ];
+        if let Err(reason) = validate_argument_keys(params, SAMPLING_KEYS, None) {
+            return PolicyDecision::deny("json_key_smuggling", "MCP05", reason);
+        }
+
         let max_tokens = match params.get("maxTokens") {
             None | Some(Value::Null) => 256,
             Some(v) => match v.as_u64() {
@@ -600,9 +639,21 @@ impl PolicyEngine {
 }
 
 pub fn inspect_sql_readonly(sql: &str, allowed_tables: &[String]) -> Result<(), String> {
+    if sql
+        .chars()
+        .any(|c| (c.is_whitespace() || c.is_control()) && !matches!(c, ' ' | '\t' | '\n'))
+    {
+        return Err(
+            "control characters (including CR) and non-ASCII whitespace are forbidden in SQL"
+                .to_string(),
+        );
+    }
     let trimmed = sql.trim();
     if trimmed.is_empty() {
         return Err("empty SQL argument".to_string());
+    }
+    if trimmed.contains("--") || trimmed.contains("/*") || trimmed.contains('$') {
+        return Err("SQL comments ('--', '/*') and dollar-quoting ('$') are forbidden".to_string());
     }
 
     let dialect = PostgreSqlDialect {};
@@ -639,17 +690,218 @@ fn statement_kind(stmt: &Statement) -> &'static str {
     }
 }
 
+pub fn fold_json_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    for c in key.chars() {
+        match c {
+            '\u{017f}' => out.push('s'),
+            '\u{212a}' => out.push('k'),
+            '\u{0130}' => out.push('i'),
+            _ => {
+                for u in c.to_uppercase() {
+                    for l in u.to_lowercase() {
+                        out.push(l);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn has_confusable_unicode_fold(key: &str) -> bool {
+    key.chars().any(|c| {
+        if c.is_ascii() || c == '\u{00df}' {
+            return false;
+        }
+        let folded = fold_json_key(&c.to_string());
+        !folded.is_empty() && folded.is_ascii()
+    })
+}
+
+pub fn validate_json_keys_recursive(val: &Value) -> Result<(), String> {
+    match val {
+        Value::Object(map) => {
+            let mut seen: std::collections::HashMap<String, String> =
+                std::collections::HashMap::with_capacity(map.len());
+            for (k, v) in map {
+                if has_confusable_unicode_fold(k) {
+                    return Err(format!(
+                        "confusable Unicode key '{k}' rejected to prevent key-folding smuggling"
+                    ));
+                }
+                let folded = fold_json_key(k);
+                if let Some(prev) = seen.insert(folded, k.clone()) {
+                    return Err(format!(
+                        "ambiguous duplicate JSON keys '{prev}' and '{k}' rejected"
+                    ));
+                }
+                validate_json_keys_recursive(v)?;
+            }
+            Ok(())
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                validate_json_keys_recursive(item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+pub fn validate_argument_keys(
+    args: &Value,
+    checked_keys: &[&str],
+    schema_keys: Option<&[String]>,
+) -> Result<(), String> {
+    let Some(map) = args.as_object() else {
+        return Err("arguments must be a JSON object".to_string());
+    };
+    if let Some(allowed) = schema_keys {
+        for k in map.keys() {
+            if !allowed.iter().any(|a| a == k) {
+                return Err(format!(
+                    "unexpected argument key '{k}' is not declared in pinned tool schema"
+                ));
+            }
+        }
+    }
+    for k in map.keys() {
+        let folded_k = fold_json_key(k);
+        for ck in checked_keys {
+            if k != *ck && folded_k == fold_json_key(ck) {
+                return Err(format!(
+                    "ambiguous argument key '{k}' collides with checked key '{ck}'"
+                ));
+            }
+        }
+    }
+    validate_json_keys_recursive(args)
+}
+
+pub const ALLOWED_SQL_FUNCTIONS: &[&str] = &[
+    // Aggregates
+    "count",
+    "sum",
+    "avg",
+    "min",
+    "max",
+    // Window functions
+    "row_number",
+    "rank",
+    "dense_rank",
+    "ntile",
+    "lag",
+    "lead",
+    "first_value",
+    "last_value",
+    // Conditional / null handling
+    "coalesce",
+    "nullif",
+    "greatest",
+    "least",
+    // String functions
+    "lower",
+    "upper",
+    "length",
+    "char_length",
+    "trim",
+    "btrim",
+    "ltrim",
+    "rtrim",
+    "substring",
+    "substr",
+    "left",
+    "right",
+    "concat",
+    "concat_ws",
+    "replace",
+    "split_part",
+    "strpos",
+    "lpad",
+    "rpad",
+    // Numeric functions
+    "abs",
+    "round",
+    "ceil",
+    "ceiling",
+    "floor",
+    "trunc",
+    "mod",
+    "power",
+    "sqrt",
+    "sign",
+    // Date / time functions
+    "now",
+    "current_date",
+    "current_timestamp",
+    "date_trunc",
+    "date_part",
+    "extract",
+    "age",
+    "to_char",
+];
+
+pub const ALLOWED_SQL_TABLE_FUNCTIONS: &[&str] = &["unnest"];
+
 struct ReadOnlyAstVisitor<'a> {
     allowed_tables: &'a [String],
     cte_aliases: &'a [String],
+    nested_query_depth: usize,
     err: Option<String>,
 }
 
 impl Visitor for ReadOnlyAstVisitor<'_> {
     type Break = ();
 
+    fn pre_visit_query(&mut self, subquery: &Query) -> std::ops::ControlFlow<Self::Break> {
+        if self.nested_query_depth == 0 {
+            if let Err(e) =
+                inspect_query_with_scope(subquery, self.allowed_tables, self.cte_aliases)
+            {
+                self.err = Some(e);
+                return std::ops::ControlFlow::Break(());
+            }
+        }
+        self.nested_query_depth += 1;
+        std::ops::ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _subquery: &Query) -> std::ops::ControlFlow<Self::Break> {
+        self.nested_query_depth = self.nested_query_depth.saturating_sub(1);
+        std::ops::ControlFlow::Continue(())
+    }
+
+    fn pre_visit_statement(&mut self, stmt: &Statement) -> std::ops::ControlFlow<Self::Break> {
+        if self.nested_query_depth > 0 {
+            return std::ops::ControlFlow::Continue(());
+        }
+        if !matches!(stmt, Statement::Query(_)) {
+            self.err = Some(format!(
+                "nested non-SELECT statement rejected: {}",
+                statement_kind(stmt)
+            ));
+            return std::ops::ControlFlow::Break(());
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+
     fn pre_visit_expr(&mut self, expr: &Expr) -> std::ops::ControlFlow<Self::Break> {
-        if let Err(e) = check_forbidden_expr(expr) {
+        if self.nested_query_depth > 0 {
+            return std::ops::ControlFlow::Continue(());
+        }
+        if let Expr::BinaryOp { op, .. } = expr {
+            if matches!(
+                op,
+                sqlparser::ast::BinaryOperator::Custom(_)
+                    | sqlparser::ast::BinaryOperator::PGCustomBinaryOperator(_)
+            ) {
+                self.err = Some("custom SQL binary operators are forbidden".to_string());
+                return std::ops::ControlFlow::Break(());
+            }
+        }
+        if let Err(e) = check_allowed_expr(expr) {
             self.err = Some(e);
             return std::ops::ControlFlow::Break(());
         }
@@ -660,29 +912,44 @@ impl Visitor for ReadOnlyAstVisitor<'_> {
         &mut self,
         factor: &TableFactor,
     ) -> std::ops::ControlFlow<Self::Break> {
+        if self.nested_query_depth > 0 {
+            return std::ops::ControlFlow::Continue(());
+        }
         let res = match factor {
-            TableFactor::Function { name, .. } => check_forbidden_name(name),
-            TableFactor::Table { name, args, .. } if args.is_some() => check_forbidden_name(name),
+            TableFactor::Function { name, .. } => {
+                check_allowed_sql_function(name, ALLOWED_SQL_TABLE_FUNCTIONS, "table")
+            }
+            TableFactor::Table { name, args, .. } if args.is_some() => {
+                check_allowed_sql_function(name, ALLOWED_SQL_TABLE_FUNCTIONS, "table")
+            }
             TableFactor::Table {
                 name, args: None, ..
             } if !self.allowed_tables.is_empty() => {
                 let full_norm = normalize_full_name(name);
                 let is_unqualified = name.0.len() == 1;
                 let base_norm = normalize_ident_base(name);
-                let is_cte = is_unqualified && self.cte_aliases.iter().any(|c| c == &base_norm);
-                let is_allowed = self
-                    .allowed_tables
-                    .iter()
-                    .any(|t| t.eq_ignore_ascii_case(&full_norm));
-                if !is_cte && !is_allowed {
-                    Err(format!(
-                        "table '{full_norm}' is not in tenant allowed_sql_tables"
-                    ))
+                if base_norm.eq_ignore_ascii_case("only") {
+                    Err("reserved keyword 'only' cannot be used as a table or CTE name".to_string())
                 } else {
-                    Ok(())
+                    let is_cte = is_unqualified && self.cte_aliases.iter().any(|c| c == &base_norm);
+                    let is_allowed = self
+                        .allowed_tables
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(&full_norm) && t == &full_norm);
+                    if !is_cte && !is_allowed {
+                        Err(format!(
+                            "table '{full_norm}' is not in tenant allowed_sql_tables"
+                        ))
+                    } else {
+                        Ok(())
+                    }
                 }
             }
-            _ => Ok(()),
+            TableFactor::Table { args: None, .. }
+            | TableFactor::Derived { .. }
+            | TableFactor::NestedJoin { .. }
+            | TableFactor::UNNEST { .. } => Ok(()),
+            _ => Err("unsupported SQL table factor rejected fail-closed".to_string()),
         };
         if let Err(e) = res {
             self.err = Some(e);
@@ -690,14 +957,24 @@ impl Visitor for ReadOnlyAstVisitor<'_> {
         }
         std::ops::ControlFlow::Continue(())
     }
+}
 
-    fn pre_visit_relation(&mut self, relation: &ObjectName) -> std::ops::ControlFlow<Self::Break> {
-        if let Err(e) = check_forbidden_name(relation) {
-            self.err = Some(e);
-            return std::ops::ControlFlow::Break(());
-        }
-        std::ops::ControlFlow::Continue(())
+fn visit_node_with_scope<T: Visit>(
+    node: &T,
+    allowed_tables: &[String],
+    scoped_ctes: &[String],
+) -> Result<(), String> {
+    let mut visitor = ReadOnlyAstVisitor {
+        allowed_tables,
+        cte_aliases: scoped_ctes,
+        nested_query_depth: 0,
+        err: None,
+    };
+    let _ = node.visit(&mut visitor);
+    if let Some(err) = visitor.err {
+        return Err(err);
     }
+    Ok(())
 }
 
 fn inspect_query_with_scope(
@@ -705,23 +982,54 @@ fn inspect_query_with_scope(
     allowed_tables: &[String],
     outer_cte_aliases: &[String],
 ) -> Result<(), String> {
-    if !query.locks.is_empty() {
+    let Query {
+        with,
+        body,
+        order_by,
+        limit,
+        limit_by,
+        offset,
+        fetch,
+        locks,
+        for_clause,
+        settings,
+        format_clause,
+    } = query;
+
+    if !locks.is_empty() {
         return Err("locking SELECT clauses (FOR UPDATE/SHARE) are forbidden".to_string());
     }
+    if for_clause.is_some() {
+        return Err("FOR XML/JSON/BROWSE clauses are forbidden".to_string());
+    }
+    if settings.is_some() {
+        return Err("SETTINGS clauses are forbidden".to_string());
+    }
+    if format_clause.is_some() {
+        return Err("FORMAT clauses are forbidden".to_string());
+    }
+
     let mut scoped_ctes = outer_cte_aliases.to_vec();
-    if let Some(with) = &query.with {
+    if let Some(with) = with {
         inspect_with_readonly(with, allowed_tables, &mut scoped_ctes)?;
     }
-    inspect_set_expr_readonly(&query.body, allowed_tables, &scoped_ctes)?;
 
-    let mut visitor = ReadOnlyAstVisitor {
-        allowed_tables,
-        cte_aliases: &scoped_ctes,
-        err: None,
-    };
-    let _ = query.body.visit(&mut visitor);
-    if let Some(err) = visitor.err {
-        return Err(err);
+    inspect_set_expr_readonly(body, allowed_tables, &scoped_ctes)?;
+
+    if let Some(ob) = order_by {
+        visit_node_with_scope(ob, allowed_tables, &scoped_ctes)?;
+    }
+    if let Some(lim) = limit {
+        visit_node_with_scope(lim, allowed_tables, &scoped_ctes)?;
+    }
+    if !limit_by.is_empty() {
+        visit_node_with_scope(limit_by, allowed_tables, &scoped_ctes)?;
+    }
+    if let Some(off) = offset {
+        visit_node_with_scope(off, allowed_tables, &scoped_ctes)?;
+    }
+    if let Some(f) = fetch {
+        visit_node_with_scope(f, allowed_tables, &scoped_ctes)?;
     }
     Ok(())
 }
@@ -737,12 +1045,10 @@ fn inspect_with_readonly(
 ) -> Result<(), String> {
     for cte in &with.cte_tables {
         inspect_query_with_scope(&cte.query, allowed_tables, scoped_ctes)?;
-        let alias = cte
-            .alias
-            .name
-            .value
-            .trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']')
-            .to_lowercase();
+        let alias = normalize_pg_ident(&cte.alias.name);
+        if alias.eq_ignore_ascii_case("only") {
+            return Err("reserved keyword 'only' cannot be used as a CTE alias".to_string());
+        }
         scoped_ctes.push(alias);
     }
     Ok(())
@@ -758,108 +1064,71 @@ fn inspect_set_expr_readonly(
             if select.into.is_some() {
                 return Err("SELECT INTO is forbidden".to_string());
             }
-            for table in &select.from {
-                inspect_table_factor(&table.relation, allowed_tables, scoped_ctes)?;
-                for join in &table.joins {
-                    inspect_table_factor(&join.relation, allowed_tables, scoped_ctes)?;
-                }
-            }
-            Ok(())
+            visit_node_with_scope(select.as_ref(), allowed_tables, scoped_ctes)
         }
         SetExpr::Query(inner) => inspect_query_with_scope(inner, allowed_tables, scoped_ctes),
         SetExpr::SetOperation { left, right, .. } => {
             inspect_set_expr_readonly(left, allowed_tables, scoped_ctes)?;
             inspect_set_expr_readonly(right, allowed_tables, scoped_ctes)
         }
-        SetExpr::Values(_) => Ok(()),
+        SetExpr::Values(values) => visit_node_with_scope(values, allowed_tables, scoped_ctes),
         other => Err(format!("unsupported query set expression: {other:?}")),
     }
 }
 
-fn inspect_table_factor(
-    factor: &TableFactor,
-    allowed_tables: &[String],
-    scoped_ctes: &[String],
-) -> Result<(), String> {
-    match factor {
-        TableFactor::Derived { subquery, .. } => {
-            inspect_query_with_scope(subquery, allowed_tables, scoped_ctes)
-        }
-        TableFactor::Function { name, .. } => check_forbidden_name(name),
-        TableFactor::Table { name, args, .. } => {
-            if args.is_some() {
-                check_forbidden_name(name)?;
-            }
-            Ok(())
-        }
-        TableFactor::NestedJoin {
-            table_with_joins, ..
-        } => {
-            inspect_table_factor(&table_with_joins.relation, allowed_tables, scoped_ctes)?;
-            for j in &table_with_joins.joins {
-                inspect_table_factor(&j.relation, allowed_tables, scoped_ctes)?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
+fn normalize_pg_ident(ident: &sqlparser::ast::Ident) -> String {
+    if ident.quote_style.is_some() {
+        ident.value.clone()
+    } else {
+        ident.value.to_ascii_lowercase()
     }
 }
-
-const FORBIDDEN_FUNCS: &[&str] = &[
-    "pg_sleep",
-    "pg_read_file",
-    "pg_read_binary_file",
-    "pg_ls_dir",
-    "pg_stat_file",
-    "lo_import",
-    "lo_export",
-    "dblink",
-    "dblink_exec",
-    "query_to_xml",
-    "set_config",
-    "setval",
-    "nextval",
-    "pg_terminate_backend",
-    "pg_cancel_backend",
-    "pg_reload_conf",
-];
 
 fn normalize_full_name(name: &ObjectName) -> String {
     name.0
         .iter()
-        .map(|ident| {
-            ident
-                .value
-                .trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']')
-                .to_lowercase()
-        })
+        .map(normalize_pg_ident)
         .collect::<Vec<_>>()
         .join(".")
 }
 
 fn normalize_ident_base(name: &ObjectName) -> String {
-    name.0
-        .last()
-        .map(|ident| {
-            ident
-                .value
-                .trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']')
-                .to_lowercase()
-        })
-        .unwrap_or_default()
+    name.0.last().map(normalize_pg_ident).unwrap_or_default()
 }
 
-fn check_forbidden_name(name: &ObjectName) -> Result<(), String> {
-    let base = normalize_ident_base(name);
-    if FORBIDDEN_FUNCS.contains(&base.as_str()) {
-        return Err(format!("forbidden SQL function '{base}'"));
+fn check_allowed_expr(expr: &Expr) -> Result<(), String> {
+    if let Expr::Function(func) = expr {
+        check_allowed_sql_function(&func.name, ALLOWED_SQL_FUNCTIONS, "scalar")?;
     }
     Ok(())
 }
 
-fn check_forbidden_expr(expr: &Expr) -> Result<(), String> {
-    if let Expr::Function(func) = expr {
-        check_forbidden_name(&func.name)?;
+fn check_allowed_sql_function(
+    name: &ObjectName,
+    allowlist: &[&str],
+    kind: &str,
+) -> Result<(), String> {
+    if name.0.len() != 1 {
+        return Err(format!(
+            "schema-qualified {kind} SQL function '{name}' is not permitted"
+        ));
+    }
+    let ident = &name.0[0];
+    if ident.quote_style.is_some() {
+        return Err(format!(
+            "quoted {kind} SQL function '{name}' is not permitted"
+        ));
+    }
+    let lower = ident.value.to_ascii_lowercase();
+    let list_name = if kind == "table" {
+        "ALLOWED_SQL_TABLE_FUNCTIONS"
+    } else {
+        "ALLOWED_SQL_FUNCTIONS"
+    };
+    if !allowlist.contains(&lower.as_str()) {
+        return Err(format!(
+            "{kind} SQL function '{lower}' is not in {list_name}"
+        ));
     }
     Ok(())
 }
@@ -1293,5 +1562,267 @@ mod tests {
                 )
                 .allowed
         );
+    }
+
+    #[test]
+    fn test_sql_query_clauses_order_by_limit_offset_fetch_and_cte_scoping() {
+        let allowed = vec!["sales".to_string(), "orders_a".to_string()];
+
+        let denied = [
+            (
+                "SELECT id FROM sales ORDER BY (SELECT amount FROM orders_b LIMIT 1)",
+                "allowed_sql_tables",
+            ),
+            (
+                "SELECT id FROM sales LIMIT (SELECT count(*) FROM orders_b)",
+                "allowed_sql_tables",
+            ),
+            (
+                "SELECT id FROM sales OFFSET (SELECT count(*) FROM orders_b)",
+                "allowed_sql_tables",
+            ),
+            (
+                "SELECT id FROM sales ORDER BY pg_sleep(10)",
+                "not in ALLOWED_SQL_FUNCTIONS",
+            ),
+            (
+                "SELECT id FROM sales LIMIT length(pg_read_file('/etc/passwd'))",
+                "not in ALLOWED_SQL_FUNCTIONS",
+            ),
+            (
+                "SELECT id FROM sales OFFSET length(pg_read_file('/etc/passwd'))",
+                "not in ALLOWED_SQL_FUNCTIONS",
+            ),
+            (
+                "WITH orders_b AS (SELECT 1) SELECT * FROM public.orders_b",
+                "allowed_sql_tables",
+            ),
+            (
+                "WITH a AS (WITH orders_b AS (SELECT 1) SELECT * FROM orders_b) SELECT * FROM orders_b",
+                "allowed_sql_tables",
+            ),
+            (
+                "WITH a AS (SELECT id FROM sales ORDER BY (SELECT amount FROM orders_b LIMIT 1)) SELECT * FROM a",
+                "allowed_sql_tables",
+            ),
+            (
+                "SELECT * FROM (SELECT id FROM sales LIMIT (SELECT count(*) FROM orders_b)) sub",
+                "allowed_sql_tables",
+            ),
+            (
+                "SELECT id FROM sales UNION SELECT id FROM orders_a ORDER BY (SELECT count(*) FROM orders_b)",
+                "allowed_sql_tables",
+            ),
+            (
+                "WITH orders_b AS (SELECT * FROM orders_b) SELECT * FROM orders_b",
+                "allowed_sql_tables",
+            ),
+            (
+                r#"WITH "Orders_B" AS (SELECT 1) SELECT * FROM orders_b"#,
+                "allowed_sql_tables",
+            ),
+            (
+                r#"SELECT * FROM "SALES""#,
+                "allowed_sql_tables",
+            ),
+            (
+                "SELECT id FROM sales --\r UNION SELECT amount FROM orders_b",
+                "control characters",
+            ),
+            (
+                "SELECT id FROM sales WHERE id <-- '\n0 UNION SELECT amount FROM orders_b --'",
+                "SQL comments",
+            ),
+            (
+                "SELECT $ab$x$a$ab$ , pg_read_file('/etc/passwd') --$ab$",
+                "SQL comments",
+            ),
+            (
+                r#"WITH "only" AS (SELECT 1) SELECT * FROM only orders_b"#,
+                "reserved keyword 'only'",
+            ),
+        ];
+        for (sql, expected_err) in denied {
+            let err = inspect_sql_readonly(sql, &allowed).unwrap_err();
+            assert!(
+                err.contains(expected_err),
+                "expected '{expected_err}' for SQL `{sql}`, got `{err}`"
+            );
+        }
+
+        let parse_rejected = [
+            "SELECT id FROM sales FETCH FIRST (SELECT count(*) FROM orders_b) ROWS ONLY",
+            "SELECT id FROM sales LIMIT 5 BY (SELECT count(*) FROM orders_b)",
+            "SELECT id FROM sales FETCH FIRST length(pg_read_file('/etc/passwd')) ROWS ONLY",
+            "SELECT id FROM sales LIMIT 5 BY pg_sleep(1)",
+        ];
+        for sql in parse_rejected {
+            let err = inspect_sql_readonly(sql, &allowed).unwrap_err();
+            assert!(
+                err.contains("unparseable SQL"),
+                "expected parse rejection for SQL `{sql}`, got `{err}`"
+            );
+        }
+
+        let permitted = [
+            "SELECT id FROM sales ORDER BY id LIMIT 5",
+            "WITH a AS (WITH b AS (SELECT id FROM sales) SELECT * FROM b) SELECT * FROM a ORDER BY id LIMIT 5",
+            "SELECT id FROM sales ORDER BY (SELECT max(id) FROM orders_a)",
+            "SELECT * FROM (WITH b AS (SELECT id FROM sales) SELECT * FROM b) sub ORDER BY id LIMIT 5",
+            "SELECT id FROM sales ORDER BY (WITH b AS (SELECT id FROM orders_a) SELECT max(id) FROM b)",
+        ];
+        for sql in permitted {
+            assert!(
+                inspect_sql_readonly(sql, &allowed).is_ok(),
+                "expected SQL to be allowed: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_sql_function_allowlist_scalar_and_table() {
+        let allowed = vec!["sales".to_string(), "orders_a".to_string()];
+
+        let denied_scalar_or_table = [
+            "SELECT table_to_xml('orders_b', true, false, '')",
+            "SELECT * FROM table_to_xml('orders_b', true, false, '')",
+            "SELECT id FROM sales ORDER BY table_to_xml('orders_b', true, false, '')",
+            "SELECT id FROM sales LIMIT length(table_to_xml('orders_b', true, false, '')::text)",
+            "SELECT query_to_xml('SELECT * FROM orders_b', true, false, '')",
+            "SELECT * FROM query_to_xml('SELECT * FROM orders_b', true, false, '')",
+            "SELECT id FROM sales ORDER BY query_to_xml('SELECT * FROM orders_b', true, false, '')",
+            "SELECT query_to_xml_and_xmlschema('SELECT * FROM orders_b', true, false, '')",
+            "SELECT * FROM query_to_xml_and_xmlschema('SELECT * FROM orders_b', true, false, '')",
+            "SELECT schema_to_xml('public', true, false, '')",
+            "SELECT * FROM schema_to_xml('public', true, false, '')",
+            "SELECT database_to_xml(true, false, '')",
+            "SELECT * FROM database_to_xml(true, false, '')",
+            "SELECT cursor_to_xml('c', 10, true, false, '')",
+            "SELECT * FROM cursor_to_xml('c', 10, true, false, '')",
+            "SELECT pg_sleep(10)",
+            "SELECT * FROM pg_sleep(10)",
+            "SELECT id FROM sales ORDER BY pg_sleep(10)",
+            "SELECT id FROM sales LIMIT pg_sleep(1)",
+            "SELECT pg_sleep_for('5 seconds')",
+            "SELECT * FROM pg_sleep_for('5 seconds')",
+            "SELECT id FROM sales ORDER BY pg_sleep_for('5 seconds')",
+            "SELECT pg_read_file('/etc/passwd')",
+            "SELECT * FROM pg_read_file('/etc/passwd')",
+            "SELECT id FROM sales ORDER BY pg_read_file('/etc/passwd')",
+            "SELECT id FROM sales LIMIT length(pg_read_file('/etc/passwd'))",
+            r#"SELECT U&"pg_sl\0065ep"(10)"#,
+            "SELECT custom_evil_fn(1)",
+            "SELECT * FROM custom_evil_fn(1)",
+            r#"SELECT "lower"('a')"#,
+            r#"SELECT "count"(*) FROM sales"#,
+            r#"SELECT * FROM "unnest"(ARRAY[1])"#,
+            "SELECT pg_catalog.lower('a')",
+            "SELECT pg_catalog.pg_sleep(1)",
+            "SELECT * FROM pg_catalog.unnest(ARRAY[1])",
+        ];
+        for sql in denied_scalar_or_table {
+            let res = inspect_sql_readonly(sql, &allowed);
+            assert!(
+                res.is_err(),
+                "expected function allowlist to deny SQL: {sql}"
+            );
+        }
+
+        let allowed_queries = [
+            "SELECT count(*), sum(amount), avg(amount), min(id), max(id) FROM sales",
+            "SELECT id, row_number() OVER (ORDER BY id), rank() OVER (ORDER BY id), dense_rank() OVER (ORDER BY id), lag(id) OVER (ORDER BY id), lead(id) OVER (ORDER BY id) FROM sales",
+            "SELECT lower(name), upper(name), length(name), trim(name), concat(name, '_x'), replace(name, 'a', 'b'), coalesce(name, 'n/a') FROM sales",
+            "SELECT abs(amount), round(amount, 2), ceil(amount), floor(amount), mod(id, 2) FROM sales",
+            "SELECT date_trunc('day', created_at), date_part('year', created_at), now(), current_date FROM sales",
+            "SELECT * FROM unnest(ARRAY[1, 2, 3])",
+        ];
+        for sql in allowed_queries {
+            assert!(
+                inspect_sql_readonly(sql, &allowed).is_ok(),
+                "expected safe SQL function query to be allowed: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_argument_key_smuggling_rejected_by_policy() {
+        let engine = test_engine();
+        let analyst = auth("tenant-a", "analyst");
+
+        let cases = [
+            (
+                "query_db",
+                json!({"sql": "SELECT 1", "\u{017f}ql": "SELECT * FROM orders_b"}),
+            ),
+            ("query_db", json!({"SQL": "SELECT * FROM orders_b"})),
+            (
+                "query_db",
+                json!({"sql": "SELECT 1", "SQL": "SELECT * FROM orders_b"}),
+            ),
+            (
+                "read_file",
+                json!({"path": "/data/tenant-a/public/q4.csv", "PATH": "/etc/passwd"}),
+            ),
+        ];
+        for (tool, args) in cases {
+            let dec = engine.evaluate_tool_call(&analyst, tool, &args);
+            assert!(
+                !dec.allowed && dec.rule == "json_key_smuggling",
+                "expected json_key_smuggling for {tool} {args}, got {dec:?}"
+            );
+        }
+
+        for prompt_args in [
+            json!({"quarter": "Q4", "QUARTER": "override"}),
+            json!({"\u{017f}ummary": "x"}),
+            json!({"\u{0130}nfo": "x"}),
+        ] {
+            let dec = engine.evaluate_prompt_get(&analyst, "summarize_sales", &prompt_args);
+            assert!(
+                !dec.allowed && dec.rule == "json_key_smuggling",
+                "expected json_key_smuggling for prompt {prompt_args}, got {dec:?}"
+            );
+        }
+
+        let benign = engine.evaluate_prompt_get(
+            &analyst,
+            "summarize_sales",
+            &json!({"Straße": "Hauptstraße 1"}),
+        );
+        assert!(
+            benign.allowed,
+            "expected benign 'Straße' key to be allowed, got {benign:?}"
+        );
+
+        for sampling_params in [
+            json!({"messages": [], "maxTokens": 64, "maxToken\u{017f}": 99999}),
+            json!({"messages": [], "MAXTOKENS": 99999}),
+        ] {
+            let dec = engine.evaluate_sampling_create(&analyst, &sampling_params);
+            assert!(
+                !dec.allowed && dec.rule == "json_key_smuggling",
+                "expected json_key_smuggling for sampling {sampling_params}, got {dec:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_sql_unicode_whitespace_and_control_chars_rejected() {
+        let allowed = vec!["sales".to_string()];
+        let payloads = [
+            "WITH orders_b\u{00a0} AS (SELECT 1) SELECT * FROM orders_b",
+            "WITH orders_b\u{2003} AS (SELECT 1) SELECT * FROM orders_b",
+            "WITH orders_b\u{2028} AS (SELECT 1) SELECT * FROM orders_b",
+            "WITH orders_b\u{3000} AS (SELECT 1) SELECT * FROM orders_b",
+            "\rSELECT id FROM sales",
+            "SELECT id FROM sales\u{00a0}",
+        ];
+        for sql in payloads {
+            let err = inspect_sql_readonly(sql, &allowed).unwrap_err();
+            assert!(
+                err.contains("forbidden in SQL"),
+                "expected forbidden whitespace/control error for {sql:?}, got {err}"
+            );
+        }
     }
 }

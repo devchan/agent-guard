@@ -18,7 +18,7 @@
 - `control/` — Python 3.12+ (`uv`) Control, Red-Team, Benchmarking & Governance Plane.
   - `services/mock_oidc.py` — Ephemeral `RS256` OIDC provider (`/.well-known/jwks.json`, `/token`).
   - `services/mock_mcp.py` — Naive upstream MCP JSON-RPC 2.0 server with `/admin/simulate-rug-pull` & `/admin/reset`.
-  - `src/agent_guard/` — CLI (`agent-guard`), log chain verifier, 40-payload OWASP MCP Top 10:2025 red-team harness, 6 attack-vs-fix demos, async load/latency benchmarker (`bench` + `bench-fast` with isolated `policies/bench.yaml`), and NIST AI RMF + EU AI Act compliance mapper.
+  - `src/agent_guard/` — CLI (`agent-guard`), log chain verifier, 46-payload OWASP MCP Top 10:2025 red-team harness, 6 attack-vs-fix demos, async load/latency benchmarker (`bench` + `bench-fast` with isolated `policies/bench.yaml`), and NIST AI RMF + EU AI Act compliance mapper.
 - `policies/` — `default.yaml` (declarative per-tenant/role policy) & `tools.lock.json` (canonical tool SHA-256 pins).
 - `reports/` — Generated compliance reports (`compliance.md`).
 
@@ -49,4 +49,4 @@
 - [x] **Milestone 4:** Control Plane CLI (`verify-log`, `approve`, `redteam`, `demo`, `bench`, `compliance-report`), 30+ red-team payloads, 6 demos, benchmarker + Python tests.
 - [x] **Milestone 5:** Multi-stage Dockerfiles, `Makefile`, `.github/workflows/ci.yml`, live E2E verification, and `README.md`.
 - [x] **v2.0 Upgrade:** MCP `resources/*` & `prompts/*` enforcement, Prometheus `/metrics`, `fast-mock-mcp` + `bench-fast` (`0.00 ms` p50 overhead, `7.023 MiB` RSS), 38-payload red-team suite, Helm v3 chart, OIDC IdP templates, and TLS 1.3 mTLS config.
-- [x] **v3.0 Upgrade:** Multi-upstream `UpstreamRouter`, `roots/list` & `sampling/createMessage` enforcement + upstream server-request blocking, dedicated `:9090/metrics` + fail-closed public `/metrics`, `policies/bench.yaml` isolation, fail-closed WORM HTTP audit sink (`AUDIT_SINK_URL`), 40-payload red-team suite, and Helm chart `0.3.0`.
+- [x] **v3.0 Upgrade:** Multi-upstream `UpstreamRouter`, `roots/list` & `sampling/createMessage` enforcement + upstream server-request blocking, dedicated `:9090/metrics` + fail-closed public `/metrics`, `policies/bench.yaml` isolation, fail-closed WORM HTTP audit sink (`AUDIT_SINK_URL`), 46-payload red-team suite, and Helm chart `0.3.0`.

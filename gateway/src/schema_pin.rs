@@ -62,6 +62,18 @@ pub struct VerifiedToolCatalog {
 struct CachedVerification {
     verified_at: Instant,
     violation: Option<PinViolation>,
+    allowed_arg_keys: Option<Vec<String>>,
+}
+
+pub fn extract_allowed_arg_keys(tool: &Value) -> Option<Vec<String>> {
+    let schema = tool.get("inputSchema")?.as_object()?;
+    match schema.get("additionalProperties") {
+        Some(Value::Bool(true)) | Some(Value::Object(_)) => return None,
+        Some(Value::Bool(false)) if !schema.contains_key("properties") => return Some(Vec::new()),
+        _ => {}
+    }
+    let props = schema.get("properties")?.as_object()?;
+    Some(props.keys().cloned().collect())
 }
 
 #[derive(Clone)]
@@ -150,6 +162,7 @@ impl SchemaPinGuard {
                         CachedVerification {
                             verified_at: now,
                             violation: Some(v.clone()),
+                            allowed_arg_keys: None,
                         },
                     );
                     violations.push(v);
@@ -166,6 +179,7 @@ impl SchemaPinGuard {
                         CachedVerification {
                             verified_at: now,
                             violation: Some(v.clone()),
+                            allowed_arg_keys: None,
                         },
                     );
                     violations.push(v);
@@ -176,6 +190,7 @@ impl SchemaPinGuard {
                         CachedVerification {
                             verified_at: now,
                             violation: None,
+                            allowed_arg_keys: extract_allowed_arg_keys(tool),
                         },
                     );
                     allowed.push(tool.clone());
@@ -216,6 +231,43 @@ impl SchemaPinGuard {
             }
         }
         Ok(false)
+    }
+
+    pub async fn cached_allowed_arg_keys_in_group(
+        &self,
+        group: &str,
+        tool_name: &str,
+    ) -> Option<Vec<String>> {
+        let guard = self.cache.read().await;
+        let entry = guard.get(&(group.to_string(), tool_name.to_string()))?;
+        if entry.violation.is_some() {
+            return None;
+        }
+        entry.allowed_arg_keys.clone()
+    }
+
+    pub async fn check_cached_with_schema_in_group(
+        &self,
+        group: &str,
+        tool_name: &str,
+    ) -> Result<Option<Option<Vec<String>>>, SchemaPinError> {
+        if !self.pinned.contains_key(tool_name) {
+            return Err(SchemaPinError::UnpinnedTool(tool_name.to_string()));
+        }
+        let guard = self.cache.read().await;
+        if let Some(entry) = guard.get(&(group.to_string(), tool_name.to_string())) {
+            if entry.verified_at.elapsed() <= self.ttl {
+                if let Some(v) = &entry.violation {
+                    return Err(SchemaPinError::RugPullDetected {
+                        tool: tool_name.to_string(),
+                        expected: v.expected_sha256.clone().unwrap_or_default(),
+                        actual: v.actual_sha256.clone(),
+                    });
+                }
+                return Ok(Some(entry.allowed_arg_keys.clone()));
+            }
+        }
+        Ok(None)
     }
 }
 

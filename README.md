@@ -21,7 +21,7 @@ flowchart LR
 
 ### Hybrid Plane Separation
 - **`gateway/` (Rust Data Plane):** High-concurrency Axum + Tokio JSON-RPC 2.0 HTTP/SSE reverse proxy covering MCP **`tools/*`**, **`resources/*`**, **`prompts/*`**, **`roots/list`**, and **`sampling/createMessage`** (`initialize`, `ping`, plus server-initiated request blocking on upstream responses). Owns `RS256`-only JWKS verification (with `nbf` enforcement, `mcp:tools` scope check, cache TTL, HTTP timeouts, and single-flight refresh cooldown), streaming `MAX_BODY_BYTES` enforcement (256 KB default on both request and upstream response), multi-upstream routing (`UPSTREAM_MCP_ROUTES` + per-tool `upstream` groups with fail-closed strict resolution), per-group single-flight `tools.lock.json` SHA-256 schema pinning (including SSE `tools/list` filtering), `sqlparser` full-AST `Visitor` read-only SQL inspection with per-tenant `allowed_sql_tables` and lexically scoped CTE checks, recursive percent-decoded path & resource URI jailing (rejecting whitespace/control/query/fragment/authority smuggling), per-role RBAC + sampling `maxTokens` + strict single-`@` email/secret exfiltration guards, single-round-trip atomic Redis Lua session + subject-scoped rate/loop/budget circuit breakers, full-record MAC'd CAS HITL four-eyes gates (`HITL_HMAC_SECRET`) with pre-decision fail-closed `HITL_INTENT` logging, upstream RLS identity header propagation, dedicated internal Prometheus `:9090/metrics` listener (`METRICS_BIND_ADDR`, with fail-closed public `/metrics` and constant-time SHA-256 `METRICS_BEARER_TOKEN`), and monotonic `seq` + tail-verified fail-closed HMAC-SHA256 JSONL + optional fail-closed WORM HTTP audit sink (`AUDIT_SINK_URL`, no-redirect client).
-- **`control/` (Python 3.12+ / `uv` Control, Testing & Governance Plane):** CLI (`agent-guard`), 40-case synthetic OWASP MCP Top 10:2025 / LLM10 red-team harness, 6 reproducible attack-vs-fix demos, 50-concurrent-client async benchmarker (with isolated `policies/bench.yaml` + `bench` and `bench-fast` Rust upstream profiles), cryptographic log chain & sequence verifier, NIST AI RMF + EU AI Act + OWASP MCP compliance mapper, and `mock_oidc` / `mock_mcp` services.
+- **`control/` (Python 3.12+ / `uv` Control, Testing & Governance Plane):** CLI (`agent-guard`), 46-case synthetic OWASP MCP Top 10:2025 / LLM10 red-team harness, 6 reproducible attack-vs-fix demos, 50-concurrent-client async benchmarker (with isolated `policies/bench.yaml` + `bench` and `bench-fast` Rust upstream profiles), cryptographic log chain & sequence verifier, NIST AI RMF + EU AI Act + OWASP MCP compliance mapper, and `mock_oidc` / `mock_mcp` services.
 - **`deploy/` (Production Deployment Kit):** Kubernetes Helm v3 chart v0.3.0 ([deploy/helm/agent-guard/](./deploy/helm/agent-guard/)), real IdP OIDC examples ([deploy/oidc/](./deploy/oidc/) for Okta, Entra ID, Keycloak, Auth0), and TLS 1.3 + client-certificate mTLS Nginx proxy config ([deploy/tls/nginx-mtls.conf](./deploy/tls/nginx-mtls.conf)).
 
 ---
@@ -56,7 +56,7 @@ flowchart LR
 # 1. Start private password-protected Redis, mock-oidc, mock-mcp, and Rust gateway
 make up
 
-# 2. Run the 40-case synthetic red-team suite
+# 2. Run the 46-case synthetic red-team suite
 make redteam
 
 # 3. Run all 6 reproducible attack-vs-fix demos
@@ -90,7 +90,7 @@ make test
 | Check | Result | Details |
 | :--- | :--- | :--- |
 | **Local Quality Gates (`make test`)** | **PASS** | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `13` Rust unit tests (`12` lib + `1` `fast-mock-mcp` lock parity) + `2` E2E integration tests, `ruff check .`, and `8` Python `pytest` suites |
-| **Red-Team Suite (`make redteam`)** | **40 / 40 BLOCKED** | All 40 synthetic test cases (`tools/*`, `resources/*`, `prompts/*`, `sampling/*`, auth, SQL AST, path/URI traversal, DoS, HITL) blocked by `agent-guard` |
+| **Red-Team Suite (`make redteam`)** | **46 / 46 BLOCKED** | All 46 synthetic test cases (`tools/*`, `resources/*`, `prompts/*`, `sampling/*`, auth, SQL AST, path/URI traversal, DoS, HITL) blocked by `agent-guard` |
 | **Live Demos (`make demo`)** | **6 / 6 PASS** | SQL comment-smuggled `DROP TABLE`, cross-tenant session hijack, live rug-pull, prompt-injection exfil + HITL 4-eyes approval, runaway loop breaker, and audit log tamper detection |
 | **Audit Chain (`make verify-log`)** | **PASS (118 entries)** | Clean `redteam + demo` ledger (benchmark traffic isolated to `bench-audit.jsonl` / `bench-fast-audit.jsonl`); every entry verified for monotonic `seq`, SHA-256 `prev_hash`, and `AUDIT_HMAC_SECRET` |
 | **Compliance (`make compliance`)** | **8 / 8 PASS** | NIST AI RMF, EU AI Act (Art. 12, 14, 15), and OWASP MCP Top 10:2025 ([reports/compliance.md](./reports/compliance.md)) |

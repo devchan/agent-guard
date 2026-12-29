@@ -84,7 +84,7 @@ def redteam_cmd(
     ] = "http://127.0.0.1:8082/mcp",
     admin_mcp_url: Annotated[str, typer.Option("--admin-mcp-url")] = "http://127.0.0.1:8082",
 ) -> None:
-    """Run 40 OWASP MCP Top 10 red-team payloads against gateway & naive upstream."""
+    """Run 46 OWASP MCP Top 10 red-team payloads against gateway & naive upstream."""
     passed, total = asyncio.run(
         run_redteam_suite(gateway_url, oidc_url, direct_mcp_url, admin_mcp_url)
     )

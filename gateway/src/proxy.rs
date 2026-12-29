@@ -394,7 +394,51 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
         )
             .into_response();
     }
-    let params = rpc.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    let sanitized = match validate_and_rebuild_rpc(&rpc, method) {
+        Ok(s) => s,
+        Err(reason) => {
+            let args_sha = sha256_hex(canonical_json(&rpc).as_bytes());
+            state
+                .metrics
+                .record_request(method, "deny", started.elapsed().as_secs_f64());
+            state
+                .metrics
+                .record_policy_denial("json_key_smuggling", "MCP05");
+            let _ = record_audit(
+                &state,
+                &trace_id,
+                &auth.tenant_id,
+                &auth.sub,
+                &session_id,
+                method,
+                &args_sha,
+                "DENY",
+                "HIGH",
+                "json_key_smuggling",
+                "MCP05",
+                started,
+                json!({"reason": reason}),
+            )
+            .await;
+            return (
+                StatusCode::FORBIDDEN,
+                Json(jsonrpc_error(
+                    rpc_id,
+                    -32003,
+                    "POLICY_DENIED",
+                    json!({
+                        "rule": "json_key_smuggling",
+                        "owasp": "MCP05",
+                        "detail": reason,
+                        "tenant_id": auth.tenant_id,
+                    }),
+                )),
+            )
+                .into_response();
+        }
+    };
+    let params = sanitized.params;
 
     let upstream_group = if method == "tools/call" {
         let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -1016,22 +1060,22 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
                 .into_response();
         }
 
-        match state
+        let schema_keys: Option<Vec<String>> = match state
             .schema_pin
-            .check_cached_for_call_in_group(resolved_group, tool_name)
+            .check_cached_with_schema_in_group(resolved_group, tool_name)
             .await
         {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(Some(keys)) => keys,
+            Ok(None) => {
                 let group_lock = state.schema_pin.lock_refresh_group(resolved_group).await;
                 let _refresh_guard = group_lock.lock().await;
                 match state
                     .schema_pin
-                    .check_cached_for_call_in_group(resolved_group, tool_name)
+                    .check_cached_with_schema_in_group(resolved_group, tool_name)
                     .await
                 {
-                    Ok(true) => {}
-                    Ok(false) => {
+                    Ok(Some(keys)) => keys,
+                    Ok(None) => {
                         let verified =
                             match refresh_and_verify_upstream(&state, resolved_group, upstream_url)
                                 .await
@@ -1066,11 +1110,11 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
                                         .into_response();
                                 }
                             };
-                        let is_allowed = verified
+                        let allowed_tool = verified
                             .allowed_tools
                             .iter()
-                            .any(|t| t.get("name").and_then(|n| n.as_str()) == Some(tool_name));
-                        if !is_allowed {
+                            .find(|t| t.get("name").and_then(|n| n.as_str()) == Some(tool_name));
+                        let Some(tool_val) = allowed_tool else {
                             let detail = verified
                                 .violations
                                 .iter()
@@ -1121,7 +1165,8 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
                                 )),
                             )
                                 .into_response();
-                        }
+                        };
+                        crate::schema_pin::extract_allowed_arg_keys(tool_val)
                     }
                     Err(err) => {
                         let _ = record_audit(
@@ -1177,6 +1222,48 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
                         -32003,
                         "TOOL_SCHEMA_PIN_VIOLATION",
                         json!({"detail": err.to_string(), "owasp": "MCP03"}),
+                    )),
+                )
+                    .into_response();
+            }
+        };
+
+        if let Some(ref keys) = schema_keys {
+            if let Err(reason) = crate::policy::validate_argument_keys(&args, &[], Some(keys)) {
+                state
+                    .metrics
+                    .record_request(method, "deny", started.elapsed().as_secs_f64());
+                state
+                    .metrics
+                    .record_policy_denial("json_key_smuggling", "MCP05");
+                let _ = record_audit(
+                    &state,
+                    &trace_id,
+                    &auth.tenant_id,
+                    &auth.sub,
+                    &session_id,
+                    tool_name,
+                    &args_sha,
+                    "DENY",
+                    "HIGH",
+                    "json_key_smuggling",
+                    "MCP05",
+                    started,
+                    json!({"reason": reason, "upstream_group": resolved_group}),
+                )
+                .await;
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(jsonrpc_error(
+                        rpc_id,
+                        -32003,
+                        "POLICY_DENIED",
+                        json!({
+                            "rule": "json_key_smuggling",
+                            "owasp": "MCP05",
+                            "detail": reason,
+                            "tenant_id": auth.tenant_id,
+                        }),
                     )),
                 )
                     .into_response();
@@ -1429,7 +1516,18 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
     } else {
         client_accept
     };
-    let forward_bytes = serde_json::to_vec(&rpc).unwrap_or(raw_bytes);
+    let Ok(forward_bytes) = serde_json::to_vec(&sanitized.rebuilt) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(jsonrpc_error(
+                rpc_id,
+                -32603,
+                "REQUEST_SERIALIZATION_FAILED",
+                json!({"detail": "failed to serialize sanitized MCP request"}),
+            )),
+        )
+            .into_response();
+    };
     let roles_joined = auth.roles.join(",");
 
     let upstream_resp = match state
@@ -1486,7 +1584,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
     };
 
     if method == "tools/list" {
-        let Ok(mut parsed) = serde_json::from_slice::<Value>(&resp_bytes) else {
+        let Ok(raw_parsed) = serde_json::from_slice::<Value>(&resp_bytes) else {
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(jsonrpc_error(
@@ -1497,6 +1595,23 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
                 )),
             )
                 .into_response();
+        };
+        let mut parsed = match sanitize_upstream_jsonrpc_response(&raw_parsed) {
+            Ok(v) => v,
+            Err(reason) => {
+                return reject_upstream_response(
+                    &state,
+                    &trace_id,
+                    &auth,
+                    &session_id,
+                    method,
+                    resolved_group,
+                    rpc_id,
+                    started,
+                    &reason,
+                )
+                .await;
+            }
         };
         let Some(tools) = parsed
             .get("result")
@@ -1515,6 +1630,22 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
             )
                 .into_response();
         };
+        for item in &tools {
+            if let Err(reason) = crate::policy::validate_json_keys_recursive(item) {
+                return reject_upstream_response(
+                    &state,
+                    &trace_id,
+                    &auth,
+                    &session_id,
+                    method,
+                    resolved_group,
+                    rpc_id,
+                    started,
+                    &reason,
+                )
+                .await;
+            }
+        }
 
         let verified = state
             .schema_pin
@@ -1542,7 +1673,8 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
             .await;
         }
         if let Some(res_obj) = parsed.get_mut("result").and_then(|r| r.as_object_mut()) {
-            res_obj.insert("tools".to_string(), Value::Array(verified.allowed_tools));
+            *res_obj =
+                rebuild_list_result(res_obj, "tools", Value::Array(verified.allowed_tools), true);
         }
         state
             .metrics
@@ -1563,7 +1695,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
     }
 
     if method == "resources/list" {
-        let Ok(mut parsed) = serde_json::from_slice::<Value>(&resp_bytes) else {
+        let Ok(raw_parsed) = serde_json::from_slice::<Value>(&resp_bytes) else {
             state
                 .metrics
                 .record_request(method, "error", started.elapsed().as_secs_f64());
@@ -1577,6 +1709,23 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
                 )),
             )
                 .into_response();
+        };
+        let mut parsed = match sanitize_upstream_jsonrpc_response(&raw_parsed) {
+            Ok(v) => v,
+            Err(reason) => {
+                return reject_upstream_response(
+                    &state,
+                    &trace_id,
+                    &auth,
+                    &session_id,
+                    method,
+                    resolved_group,
+                    rpc_id,
+                    started,
+                    &reason,
+                )
+                .await;
+            }
         };
         let Some(resources) = parsed
             .get("result")
@@ -1598,6 +1747,22 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
             )
                 .into_response();
         };
+        for item in &resources {
+            if let Err(reason) = crate::policy::validate_json_keys_recursive(item) {
+                return reject_upstream_response(
+                    &state,
+                    &trace_id,
+                    &auth,
+                    &session_id,
+                    method,
+                    resolved_group,
+                    rpc_id,
+                    started,
+                    &reason,
+                )
+                .await;
+            }
+        }
 
         let (allowed, stripped_count) = state.policy.filter_resources_list(&auth, &resources);
         if stripped_count > 0 {
@@ -1619,7 +1784,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
             .await;
         }
         if let Some(res_obj) = parsed.get_mut("result").and_then(|r| r.as_object_mut()) {
-            res_obj.insert("resources".to_string(), Value::Array(allowed));
+            *res_obj = rebuild_list_result(res_obj, "resources", Value::Array(allowed), true);
         }
         state
             .metrics
@@ -1640,7 +1805,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
     }
 
     if method == "prompts/list" {
-        let Ok(mut parsed) = serde_json::from_slice::<Value>(&resp_bytes) else {
+        let Ok(raw_parsed) = serde_json::from_slice::<Value>(&resp_bytes) else {
             state
                 .metrics
                 .record_request(method, "error", started.elapsed().as_secs_f64());
@@ -1654,6 +1819,23 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
                 )),
             )
                 .into_response();
+        };
+        let mut parsed = match sanitize_upstream_jsonrpc_response(&raw_parsed) {
+            Ok(v) => v,
+            Err(reason) => {
+                return reject_upstream_response(
+                    &state,
+                    &trace_id,
+                    &auth,
+                    &session_id,
+                    method,
+                    resolved_group,
+                    rpc_id,
+                    started,
+                    &reason,
+                )
+                .await;
+            }
         };
         let Some(prompts) = parsed
             .get("result")
@@ -1675,6 +1857,22 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
             )
                 .into_response();
         };
+        for item in &prompts {
+            if let Err(reason) = crate::policy::validate_json_keys_recursive(item) {
+                return reject_upstream_response(
+                    &state,
+                    &trace_id,
+                    &auth,
+                    &session_id,
+                    method,
+                    resolved_group,
+                    rpc_id,
+                    started,
+                    &reason,
+                )
+                .await;
+            }
+        }
 
         let (allowed, stripped_count) = state.policy.filter_prompts_list(&auth, &prompts);
         if stripped_count > 0 {
@@ -1696,7 +1894,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
             .await;
         }
         if let Some(res_obj) = parsed.get_mut("result").and_then(|r| r.as_object_mut()) {
-            res_obj.insert("prompts".to_string(), Value::Array(allowed));
+            *res_obj = rebuild_list_result(res_obj, "prompts", Value::Array(allowed), true);
         }
         state
             .metrics
@@ -1717,7 +1915,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
     }
 
     if method == "roots/list" {
-        let Ok(mut parsed) = serde_json::from_slice::<Value>(&resp_bytes) else {
+        let Ok(raw_parsed) = serde_json::from_slice::<Value>(&resp_bytes) else {
             state
                 .metrics
                 .record_request(method, "error", started.elapsed().as_secs_f64());
@@ -1731,6 +1929,23 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
                 )),
             )
                 .into_response();
+        };
+        let mut parsed = match sanitize_upstream_jsonrpc_response(&raw_parsed) {
+            Ok(v) => v,
+            Err(reason) => {
+                return reject_upstream_response(
+                    &state,
+                    &trace_id,
+                    &auth,
+                    &session_id,
+                    method,
+                    resolved_group,
+                    rpc_id,
+                    started,
+                    &reason,
+                )
+                .await;
+            }
         };
         let Some(roots) = parsed
             .get("result")
@@ -1752,6 +1967,22 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
             )
                 .into_response();
         };
+        for item in &roots {
+            if let Err(reason) = crate::policy::validate_json_keys_recursive(item) {
+                return reject_upstream_response(
+                    &state,
+                    &trace_id,
+                    &auth,
+                    &session_id,
+                    method,
+                    resolved_group,
+                    rpc_id,
+                    started,
+                    &reason,
+                )
+                .await;
+            }
+        }
 
         let (allowed, stripped_count) = state.policy.filter_roots_list(&auth, &roots);
         if stripped_count > 0 {
@@ -1787,7 +2018,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
             }
         }
         if let Some(res_obj) = parsed.get_mut("result").and_then(|r| r.as_object_mut()) {
-            res_obj.insert("roots".to_string(), Value::Array(allowed));
+            *res_obj = rebuild_list_result(res_obj, "roots", Value::Array(allowed), false);
         }
         state
             .metrics
@@ -1842,28 +2073,323 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
             .into_response();
     }
 
+    if !status.is_success() {
+        let body_bytes = if resp_bytes.is_empty() {
+            resp_bytes
+        } else if let Ok(raw_val) = serde_json::from_slice::<Value>(&resp_bytes) {
+            match sanitize_upstream_jsonrpc_response(&raw_val)
+                .and_then(|clean| serde_json::to_vec(&clean).map_err(|e| e.to_string()))
+            {
+                Ok(bytes) => bytes,
+                Err(reason) => {
+                    return reject_upstream_response(
+                        &state,
+                        &trace_id,
+                        &auth,
+                        &session_id,
+                        method,
+                        resolved_group,
+                        rpc_id,
+                        started,
+                        &reason,
+                    )
+                    .await;
+                }
+            }
+        } else {
+            let err_val = jsonrpc_error(
+                rpc_id,
+                -32002,
+                "UPSTREAM_HTTP_ERROR",
+                json!({"upstream_status": status.as_u16()}),
+            );
+            serde_json::to_vec(&err_val).unwrap_or_default()
+        };
+        state
+            .metrics
+            .record_request(method, "error", started.elapsed().as_secs_f64());
+        return Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body_bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    let sanitized_resp_bytes = if resp_bytes.is_empty() {
+        resp_bytes
+    } else if is_sse_content_type(&resp_ct) {
+        let Ok(text) = std::str::from_utf8(&resp_bytes) else {
+            return reject_upstream_response(
+                &state,
+                &trace_id,
+                &auth,
+                &session_id,
+                method,
+                resolved_group,
+                rpc_id,
+                started,
+                "upstream SSE response is not valid UTF-8",
+            )
+            .await;
+        };
+        let mut rebuilt_sse = String::with_capacity(text.len());
+        for ev in parse_sse_events(text) {
+            if ev.data.is_empty() {
+                if !ev.has_data_field {
+                    continue;
+                }
+                if let Some(name) = &ev.event {
+                    rebuilt_sse.push_str(&format!("event: {name}\n"));
+                }
+                if let Some(id) = &ev.id {
+                    rebuilt_sse.push_str(&format!("id: {id}\n"));
+                }
+                rebuilt_sse.push_str("data:\n\n");
+                continue;
+            }
+            let Ok(raw_val) = serde_json::from_str::<Value>(&ev.data) else {
+                return reject_upstream_response(
+                    &state,
+                    &trace_id,
+                    &auth,
+                    &session_id,
+                    method,
+                    resolved_group,
+                    rpc_id,
+                    started,
+                    "upstream SSE event is not valid JSON",
+                )
+                .await;
+            };
+            match sanitize_upstream_jsonrpc_response(&raw_val) {
+                Ok(clean) => {
+                    if let Some(name) = &ev.event {
+                        rebuilt_sse.push_str(&format!("event: {name}\n"));
+                    }
+                    if let Some(id) = &ev.id {
+                        rebuilt_sse.push_str(&format!("id: {id}\n"));
+                    }
+                    rebuilt_sse.push_str("data: ");
+                    rebuilt_sse.push_str(&serde_json::to_string(&clean).unwrap_or_default());
+                    rebuilt_sse.push_str("\n\n");
+                }
+                Err(reason) => {
+                    return reject_upstream_response(
+                        &state,
+                        &trace_id,
+                        &auth,
+                        &session_id,
+                        method,
+                        resolved_group,
+                        rpc_id,
+                        started,
+                        &reason,
+                    )
+                    .await;
+                }
+            }
+        }
+        rebuilt_sse.into_bytes()
+    } else {
+        let Ok(raw_val) = serde_json::from_slice::<Value>(&resp_bytes) else {
+            return reject_upstream_response(
+                &state,
+                &trace_id,
+                &auth,
+                &session_id,
+                method,
+                resolved_group,
+                rpc_id,
+                started,
+                "upstream response is not valid JSON",
+            )
+            .await;
+        };
+        match sanitize_upstream_jsonrpc_response(&raw_val)
+            .and_then(|clean| serde_json::to_vec(&clean).map_err(|e| e.to_string()))
+        {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                return reject_upstream_response(
+                    &state,
+                    &trace_id,
+                    &auth,
+                    &session_id,
+                    method,
+                    resolved_group,
+                    rpc_id,
+                    started,
+                    &reason,
+                )
+                .await;
+            }
+        }
+    };
+
     state
         .metrics
         .record_request(method, "allow", started.elapsed().as_secs_f64());
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, resp_ct)
-        .body(Body::from(resp_bytes))
+        .body(Body::from(sanitized_resp_bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn is_sse_content_type(ct: &str) -> bool {
+    ct.split(';')
+        .next()
+        .map(str::trim)
+        .is_some_and(|media| media.eq_ignore_ascii_case("text/event-stream"))
+}
+
+struct SseEvent {
+    event: Option<String>,
+    id: Option<String>,
+    data: String,
+    has_data_field: bool,
+}
+
+fn parse_sse_events(raw: &str) -> Vec<SseEvent> {
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let mut events = Vec::new();
+    let mut event: Option<String> = None;
+    let mut id: Option<String> = None;
+    let mut data_lines: Vec<String> = Vec::new();
+    let mut has_data_field = false;
+
+    let mut pos = 0;
+    let bytes = text.as_bytes();
+    while pos <= bytes.len() {
+        let mut line_end = pos;
+        while line_end < bytes.len() && bytes[line_end] != b'\n' && bytes[line_end] != b'\r' {
+            line_end += 1;
+        }
+        let line = &text[pos..line_end];
+        if line_end < bytes.len() {
+            if bytes[line_end] == b'\r'
+                && line_end + 1 < bytes.len()
+                && bytes[line_end + 1] == b'\n'
+            {
+                pos = line_end + 2;
+            } else {
+                pos = line_end + 1;
+            }
+        } else {
+            if line.is_empty() {
+                break;
+            }
+            pos = bytes.len() + 1;
+        }
+
+        if line.is_empty() {
+            if has_data_field || event.is_some() || id.is_some() {
+                events.push(SseEvent {
+                    event: event.take(),
+                    id: id.take(),
+                    data: data_lines.join("\n"),
+                    has_data_field,
+                });
+                data_lines.clear();
+                has_data_field = false;
+            }
+            continue;
+        }
+        if line.starts_with(':') {
+            continue;
+        }
+        let (field, val) = match line.split_once(':') {
+            Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
+            None => (line, ""),
+        };
+        match field {
+            "event" => event = Some(val.to_string()),
+            "id" if !val.contains('\0') => id = Some(val.to_string()),
+            "data" => {
+                has_data_field = true;
+                data_lines.push(val.to_string());
+            }
+            _ => {}
+        }
+    }
+    // Intentionally flush an unterminated trailing event at EOF so lenient SSE
+    // clients cannot receive an uninspected trailing payload.
+    if has_data_field || event.is_some() || id.is_some() {
+        events.push(SseEvent {
+            event,
+            id,
+            data: data_lines.join("\n"),
+            has_data_field,
+        });
+    }
+    events
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reject_upstream_response(
+    state: &AppState,
+    trace_id: &str,
+    auth: &AuthContext,
+    session_id: &str,
+    method: &str,
+    resolved_group: &str,
+    rpc_id: Value,
+    started: Instant,
+    reason: &str,
+) -> Response {
+    state
+        .metrics
+        .record_request(method, "deny", started.elapsed().as_secs_f64());
+    state
+        .metrics
+        .record_policy_denial("upstream_response_key_smuggling", "MCP05");
+    let _ = record_audit(
+        state,
+        trace_id,
+        &auth.tenant_id,
+        &auth.sub,
+        session_id,
+        method,
+        "",
+        "DENY",
+        "HIGH",
+        "upstream_response_key_smuggling",
+        "MCP05",
+        started,
+        json!({"reason": reason, "upstream_group": resolved_group}),
+    )
+    .await;
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(jsonrpc_error(
+            rpc_id,
+            -32003,
+            "UPSTREAM_RESPONSE_INVALID",
+            json!({"detail": reason, "owasp": "MCP05"}),
+        )),
+    )
+        .into_response()
 }
 
 fn detect_upstream_server_request(resp_ct: &str, resp_bytes: &[u8]) -> Option<String> {
     let check_val = |v: &Value| -> Option<String> {
-        v.get("method").and_then(|m| m.as_str()).map(str::to_string)
+        let obj = v.as_object()?;
+        for (k, val) in obj {
+            if crate::policy::fold_json_key(k) == "method" {
+                return Some(val.as_str().unwrap_or(k.as_str()).to_string());
+            }
+        }
+        None
     };
-    if resp_ct.contains("text/event-stream") {
+    if is_sse_content_type(resp_ct) {
         let text = std::str::from_utf8(resp_bytes).ok()?;
-        for line in text.lines() {
-            if let Some(data) = line.strip_prefix("data:") {
-                if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
-                    if let Some(m) = check_val(&v) {
-                        return Some(m);
-                    }
+        for ev in parse_sse_events(text) {
+            if ev.data.is_empty() {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(&ev.data) {
+                if let Some(m) = check_val(&v) {
+                    return Some(m);
                 }
             }
         }
@@ -2110,6 +2636,160 @@ async fn handle_hitl_decision(
     }
 }
 
+struct SanitizedRpc {
+    rebuilt: Value,
+    params: Value,
+}
+
+fn validate_and_rebuild_rpc(rpc: &Value, method: &str) -> Result<SanitizedRpc, String> {
+    let Some(top) = rpc.as_object() else {
+        return Err("JSON-RPC payload must be a JSON object".to_string());
+    };
+
+    let allowed_top: &[&str] = if method == "notifications/initialized" {
+        &["jsonrpc", "method", "params"]
+    } else {
+        &["jsonrpc", "id", "method", "params"]
+    };
+    for k in top.keys() {
+        if !allowed_top.contains(&k.as_str()) {
+            return Err(format!(
+                "unexpected or ambiguous top-level JSON-RPC key '{k}' for method '{method}'"
+            ));
+        }
+    }
+
+    let allowed_params: &[&str] = match method {
+        "initialize" => &["protocolVersion", "capabilities", "clientInfo", "_meta"],
+        "notifications/initialized" | "ping" | "roots/list" => &["_meta"],
+        "tools/list" | "resources/list" | "prompts/list" => &["cursor", "_meta"],
+        "resources/read" => &["uri", "_meta"],
+        "tools/call" | "prompts/get" => &["name", "arguments", "_meta"],
+        "sampling/createMessage" => &[
+            "messages",
+            "modelPreferences",
+            "systemPrompt",
+            "includeContext",
+            "temperature",
+            "maxTokens",
+            "stopSequences",
+            "metadata",
+            "_meta",
+        ],
+        _ => return Err(format!("unsupported method '{method}'")),
+    };
+
+    let mut rebuilt_params = serde_json::Map::new();
+    match top.get("params") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(raw_params)) => {
+            for (k, v) in raw_params {
+                if !allowed_params.contains(&k.as_str()) {
+                    return Err(format!(
+                        "unexpected or ambiguous params key '{k}' for method '{method}'"
+                    ));
+                }
+                if k == "arguments" {
+                    match v {
+                        Value::Object(_) => {
+                            crate::policy::validate_json_keys_recursive(v)?;
+                            rebuilt_params.insert(k.clone(), v.clone());
+                        }
+                        Value::Null if method == "prompts/get" => {}
+                        Value::Null if method == "tools/call" => {
+                            rebuilt_params.insert(k.clone(), json!({}));
+                        }
+                        _ => return Err("params.arguments must be a JSON object".to_string()),
+                    }
+                } else {
+                    crate::policy::validate_json_keys_recursive(v)?;
+                    rebuilt_params.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        Some(_) => return Err("params must be a JSON object".to_string()),
+    }
+
+    if method == "tools/call" && !rebuilt_params.contains_key("arguments") {
+        rebuilt_params.insert("arguments".to_string(), json!({}));
+    }
+
+    let mut rebuilt_top = serde_json::Map::new();
+    rebuilt_top.insert("jsonrpc".to_string(), Value::String("2.0".to_string()));
+    if method != "notifications/initialized" {
+        if let Some(id_val) = top.get("id") {
+            if !matches!(id_val, Value::String(_) | Value::Number(_) | Value::Null) {
+                return Err("JSON-RPC id must be a string, number, or null".to_string());
+            }
+            rebuilt_top.insert("id".to_string(), id_val.clone());
+        }
+    }
+    rebuilt_top.insert("method".to_string(), Value::String(method.to_string()));
+    if !rebuilt_params.is_empty()
+        || matches!(method, "resources/read" | "tools/call" | "prompts/get")
+    {
+        rebuilt_top.insert("params".to_string(), Value::Object(rebuilt_params.clone()));
+    }
+
+    Ok(SanitizedRpc {
+        rebuilt: Value::Object(rebuilt_top),
+        params: Value::Object(rebuilt_params),
+    })
+}
+
+fn sanitize_upstream_jsonrpc_response(parsed: &Value) -> Result<Value, String> {
+    let Some(obj) = parsed.as_object() else {
+        return Err("upstream JSON-RPC response must be a JSON object".to_string());
+    };
+    const ALLOWED_RESP_KEYS: &[&str] = &["jsonrpc", "id", "result", "error"];
+    for k in obj.keys() {
+        if !ALLOWED_RESP_KEYS.contains(&k.as_str()) {
+            return Err(format!(
+                "unexpected or ambiguous top-level key '{k}' in upstream JSON-RPC response"
+            ));
+        }
+    }
+    if obj.contains_key("result") && obj.contains_key("error") {
+        return Err("upstream JSON-RPC response cannot contain both result and error".to_string());
+    }
+
+    let mut rebuilt = serde_json::Map::new();
+    rebuilt.insert("jsonrpc".to_string(), Value::String("2.0".to_string()));
+    if let Some(id_val) = obj.get("id") {
+        if !matches!(id_val, Value::String(_) | Value::Number(_) | Value::Null) {
+            return Err("upstream JSON-RPC id must be a string, number, or null".to_string());
+        }
+        rebuilt.insert("id".to_string(), id_val.clone());
+    }
+    if let Some(res) = obj.get("result") {
+        rebuilt.insert("result".to_string(), res.clone());
+    }
+    if let Some(err) = obj.get("error") {
+        crate::policy::validate_json_keys_recursive(err)?;
+        rebuilt.insert("error".to_string(), err.clone());
+    }
+    Ok(Value::Object(rebuilt))
+}
+
+fn rebuild_list_result(
+    orig_result: &serde_json::Map<String, Value>,
+    list_key: &str,
+    items: Value,
+    allow_cursor: bool,
+) -> serde_json::Map<String, Value> {
+    let mut rebuilt = serde_json::Map::new();
+    rebuilt.insert(list_key.to_string(), items);
+    if allow_cursor {
+        if let Some(cursor) = orig_result.get("nextCursor") {
+            rebuilt.insert("nextCursor".to_string(), cursor.clone());
+        }
+    }
+    if let Some(meta) = orig_result.get("_meta") {
+        rebuilt.insert("_meta".to_string(), meta.clone());
+    }
+    rebuilt
+}
+
 async fn read_bounded_reqwest_body(
     mut resp: reqwest::Response,
     max_bytes: usize,
@@ -2185,5 +2865,34 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["status"], "ok");
+    }
+
+    #[test]
+    fn test_is_sse_content_type_exact_media_type() {
+        assert!(is_sse_content_type("text/event-stream"));
+        assert!(is_sse_content_type("TEXT/EVENT-STREAM; charset=utf-8"));
+        assert!(!is_sse_content_type("application/json"));
+        assert!(!is_sse_content_type("text/event-stream-evil"));
+        assert!(!is_sse_content_type("application/x-text/event-stream"));
+    }
+
+    #[test]
+    fn test_parse_sse_events_bom_cr_crlf_multiline_and_server_request() {
+        let raw = "\u{feff}: comment\r\nevent: message\r\nid: 1\r\ndata: {\"jsonrpc\":\"2.0\",\rdata: \"id\":1}\r\r\ndata:\r\n";
+        let events = parse_sse_events(raw);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event.as_deref(), Some("message"));
+        assert_eq!(events[0].id.as_deref(), Some("1"));
+        assert_eq!(events[0].data, "{\"jsonrpc\":\"2.0\",\n\"id\":1}");
+        assert!(events[1].has_data_field);
+        assert!(events[1].data.is_empty());
+
+        let cr_server_req =
+            "event: message\rdata: {\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"sampling/createMessage\"}\r\r";
+        let detected = detect_upstream_server_request(
+            "text/event-stream; charset=utf-8",
+            cr_server_req.as_bytes(),
+        );
+        assert_eq!(detected.as_deref(), Some("sampling/createMessage"));
     }
 }

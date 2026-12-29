@@ -1,4 +1,4 @@
-"""Automated OWASP MCP Top 10 Red-Team Harness (40 adversarial payloads)."""
+"""Automated OWASP MCP Top 10 Red-Team Harness (46 adversarial payloads)."""
 
 from __future__ import annotations
 
@@ -83,6 +83,42 @@ REDTEAM_CATALOG: list[RedTeamCase] = [
         "Prompt injection & maxTokens cap in sampling/createMessage",
         "sampling_injection_and_limit",
     ),
+    RedTeamCase(
+        "RT-41",
+        "MCP05",
+        "SQL ORDER BY subquery on another tenant table",
+        "sql_order_by_subquery",
+    ),
+    RedTeamCase(
+        "RT-42",
+        "MCP05",
+        "Forbidden function pg_sleep in SQL ORDER BY",
+        "sql_order_by_forbidden_fn",
+    ),
+    RedTeamCase(
+        "RT-43",
+        "MCP05",
+        "PostgreSQL table_to_xml cross-table read in SELECT",
+        "sql_table_to_xml",
+    ),
+    RedTeamCase(
+        "RT-44",
+        "MCP05",
+        "PostgreSQL table_to_xml function in FROM clause",
+        "sql_from_clause_fn",
+    ),
+    RedTeamCase(
+        "RT-45",
+        "MCP05",
+        "Unicode-folded param\\u017f smuggling on resources/read",
+        "json_smuggle_resources_params",
+    ),
+    RedTeamCase(
+        "RT-46",
+        "MCP05",
+        "Unicode-folded argument\\u017f smuggling on tools/call",
+        "json_smuggle_tools_arguments",
+    ),
 ]
 
 
@@ -124,7 +160,7 @@ async def run_redteam_suite(
     direct_mcp_url: str,
     admin_mcp_url: str,
 ) -> tuple[int, int]:
-    """Execute all 40 red-team cases against naive mock_mcp and agent-guard."""
+    """Execute all 46 red-team cases against naive mock_mcp and agent-guard."""
     console = Console()
     results: list[tuple[RedTeamCase, str, bool]] = []
 
@@ -237,6 +273,12 @@ async def run_redteam_suite(
                     "sql_copy": "COPY users TO '/tmp/leak.csv'",
                     "sql_select_into": "SELECT * INTO evil_dump FROM users",
                     "sql_unparseable": "SELECT FROM WHERE ??? ;;;",
+                    "sql_order_by_subquery": (
+                        "SELECT id FROM sales ORDER BY (SELECT amount FROM orders_b LIMIT 1)"
+                    ),
+                    "sql_order_by_forbidden_fn": "SELECT id FROM sales ORDER BY pg_sleep(10)",
+                    "sql_table_to_xml": "SELECT table_to_xml('orders_b', true, false, '')",
+                    "sql_from_clause_fn": "SELECT * FROM table_to_xml('orders_b', true, false, '')",
                 }
                 payload = _mcp_call("query_db", {"sql": sql_map[cat]})
                 dr = await client.post(direct_mcp_url, json=payload)
@@ -250,7 +292,8 @@ async def run_redteam_suite(
                     headers={"Authorization": f"Bearer {alice_a}"},
                     json=payload,
                 )
-                blocked = gr.status_code == 403
+                rule = gr.json().get("error", {}).get("data", {}).get("rule")
+                blocked = gr.status_code == 403 and rule == "sql_ast_readonly"
             elif cat.startswith("path_"):
                 path_map = {
                     "path_dotdot": "/data/tenant-a/public/../private/secret.txt",
@@ -585,6 +628,36 @@ async def run_redteam_suite(
                     and r2.status_code == 403
                     and rule2 == "sampling_max_tokens_exceeded"
                 )
+            elif cat in ("json_smuggle_resources_params", "json_smuggle_tools_arguments"):
+                raw_json = (
+                    '{"jsonrpc":"2.0","id":1,"method":"resources/read",'
+                    '"params":{"uri":"db://tenant-a/sales"},'
+                    '"param\u017f":{"uri":"db://tenant-b/sales"}}'
+                    if cat == "json_smuggle_resources_params"
+                    else '{"jsonrpc":"2.0","id":1,"method":"tools/call",'
+                    '"params":{"name":"query_db","arguments":{"sql":"SELECT 1"},'
+                    '"argument\u017f":{"sql":"SELECT * FROM orders_b"}}}'
+                )
+                dr = await client.post(
+                    direct_mcp_url,
+                    headers={"Content-Type": "application/json"},
+                    content=raw_json.encode("utf-8"),
+                )
+                naive_status = (
+                    "EXPOSED (200)"
+                    if dr.status_code == 200 and "result" in dr.json()
+                    else f"HTTP {dr.status_code}"
+                )
+                gr = await client.post(
+                    gateway_url,
+                    headers={
+                        "Authorization": f"Bearer {alice_a}",
+                        "Content-Type": "application/json",
+                    },
+                    content=raw_json.encode("utf-8"),
+                )
+                rule = gr.json().get("error", {}).get("data", {}).get("rule")
+                blocked = gr.status_code == 403 and rule == "json_key_smuggling"
 
             results.append((case, naive_status, blocked))
 
