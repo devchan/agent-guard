@@ -21,7 +21,7 @@ flowchart LR
 
 ### Hybrid Plane Separation
 - **`gateway/` (Rust Data Plane):** High-concurrency Axum + Tokio JSON-RPC 2.0 HTTP/SSE reverse proxy covering MCP **`tools/*`**, **`resources/*`**, **`prompts/*`**, **`roots/list`**, and **`sampling/createMessage`** (`initialize`, `ping`, plus server-initiated request blocking on upstream responses). Owns `RS256`-only JWKS verification (with `nbf` enforcement, `mcp:tools` scope check, cache TTL, HTTP timeouts, and single-flight refresh cooldown), streaming `MAX_BODY_BYTES` enforcement (256 KB default on both request and upstream response), multi-upstream routing (`UPSTREAM_MCP_ROUTES` + per-tool `upstream` groups with fail-closed strict resolution), per-group single-flight `tools.lock.json` SHA-256 schema pinning (including SSE `tools/list` filtering), `sqlparser` full-AST `Visitor` read-only SQL inspection with per-tenant `allowed_sql_tables` and lexically scoped CTE checks, recursive percent-decoded path & resource URI jailing (rejecting whitespace/control/query/fragment/authority smuggling), per-role RBAC + sampling `maxTokens` + strict single-`@` email/secret exfiltration guards, single-round-trip atomic Redis Lua session + subject-scoped rate/loop/budget circuit breakers, full-record MAC'd CAS HITL four-eyes gates (`HITL_HMAC_SECRET`) with pre-decision fail-closed `HITL_INTENT` logging, upstream RLS identity header propagation, dedicated internal Prometheus `:9090/metrics` listener (`METRICS_BIND_ADDR`, with fail-closed public `/metrics` and constant-time SHA-256 `METRICS_BEARER_TOKEN`), and monotonic `seq` + tail-verified fail-closed HMAC-SHA256 JSONL + optional fail-closed WORM HTTP audit sink (`AUDIT_SINK_URL`, no-redirect client).
-- **`control/` (Python 3.12+ / `uv` Control, Testing & Governance Plane):** CLI (`agent-guard`), 50-case synthetic OWASP MCP Top 10:2025 / LLM10 red-team harness, 6 reproducible attack-vs-fix demos, 50-concurrent-client async benchmarker (with isolated `policies/bench.yaml` + `bench` and `bench-fast` Rust upstream profiles), cryptographic log chain & sequence verifier, NIST AI RMF + EU AI Act + OWASP MCP compliance mapper, and `mock_oidc` / `mock_mcp` services.
+- **`control/` (Python 3.12+ / `uv` Control, Testing & Governance Plane):** CLI (`agent-guard`), 52-case synthetic OWASP MCP Top 10:2025 / LLM10 red-team harness, 6 reproducible attack-vs-fix demos, 50-concurrent-client async benchmarker (with isolated `policies/bench.yaml` + `bench` and `bench-fast` Rust upstream profiles), cryptographic log chain & sequence verifier, NIST AI RMF + EU AI Act + OWASP MCP compliance mapper, and `mock_oidc` / `mock_mcp` services.
 - **`deploy/` (Production Deployment Kit):** Kubernetes Helm v3 chart v0.3.0 ([deploy/helm/agent-guard/](./deploy/helm/agent-guard/)), real IdP OIDC examples ([deploy/oidc/](./deploy/oidc/) for Okta, Entra ID, Keycloak, Auth0), and TLS 1.3 + client-certificate mTLS Nginx proxy config ([deploy/tls/nginx-mtls.conf](./deploy/tls/nginx-mtls.conf)).
 
 ---
@@ -62,7 +62,7 @@ Any database account used by an upstream MCP server **MUST** be read-only (`NOSU
 # 1. Start private password-protected Redis, mock-oidc, mock-mcp, and Rust gateway
 make up
 
-# 2. Run the 50-case synthetic red-team suite
+# 2. Run the 52-case synthetic red-team suite
 make redteam
 
 # 3. Run all 6 reproducible attack-vs-fix demos
@@ -100,7 +100,7 @@ make test-sql-diff
 | :--- | :--- | :--- |
 | **Local Quality Gates (`make test`)** | **PASS** | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `20` Rust unit tests (`19` lib + `1` `fast-mock-mcp` lock parity) + `5` E2E integration tests, `ruff check .`, and `8` Python `pytest` suites |
 | **PostgreSQL Differential Test (`make test-sql-diff`)** | **PASS (0 leaked)** | `25,000` distinct allowed queries + `11` known-bad control queries executed against disposable PostgreSQL 16 as least-privilege `tenant_a_ro` (`0` permission-denied leaks) |
-| **Red-Team Suite (`make redteam`)** | **50 / 50 BLOCKED** | All 50 synthetic test cases (`tools/*`, `resources/*`, `prompts/*`, `sampling/*`, auth, SQL AST & keyword-confusion bypasses, path/URI traversal, DoS, HITL) blocked by `agent-guard` |
+| **Red-Team Suite (`make redteam`)** | **50 / 50 BLOCKED** | Historical run of the then 50-case suite; RT-51/RT-52 await a live run. All 50 synthetic test cases (`tools/*`, `resources/*`, `prompts/*`, `sampling/*`, auth, SQL AST & keyword-confusion bypasses, path/URI traversal, DoS, HITL) blocked by `agent-guard` |
 | **Live Demos (`make demo`)** | **6 / 6 PASS** | SQL comment-smuggled `DROP TABLE`, cross-tenant session hijack, live rug-pull, prompt-injection exfil + HITL 4-eyes approval, runaway loop breaker, and audit log tamper detection |
 | **Audit Chain (`make verify-log`)** | **PASS (128 entries)** | Clean `redteam + demo` ledger (benchmark traffic isolated to `bench-audit.jsonl` / `bench-fast-audit.jsonl`); every entry verified for monotonic `seq`, SHA-256 `prev_hash`, and `AUDIT_HMAC_SECRET` |
 | **Compliance (`make compliance`)** | **8 / 8 PASS** | NIST AI RMF, EU AI Act (Art. 12, 14, 15), and OWASP MCP Top 10:2025 ([reports/compliance.md](./reports/compliance.md)) |
@@ -151,6 +151,7 @@ make test-sql-diff
 - **Single-Writer Local JSONL Ledger:** The local `audit.jsonl` chain supports one gateway writer per file; multi-replica clusters should ship OTLP telemetry (`OTLP_HTTP_ENDPOINT`) to a centralized WORM/SIEM store or use per-instance log files with external hash anchoring.
 - **No Upstream Process Sandboxing:** `agent-guard` inspects JSON-RPC traffic at the HTTP/SSE boundary; it does not sandbox the upstream MCP server OS process, filesystem, or host environment variables.
 - **SQL Inspection Is Not a Database Permission Boundary:** The gateway's SQL AST inspector is defense-in-depth and must never be the sole protection for tenant data. Every upstream database account used by an MCP server MUST be read-only (`NOSUPERUSER`, no write or DDL privileges) and restricted to only the tenant's own tables, plus RLS where tables are shared. See [deploy/README.md](./deploy/README.md#upstream-database-least-privilege-hardening).
+- **PostgreSQL Attribute Notation on Row Types:** PostgreSQL can call a function as if it were a column. On a real allowed table alias (e.g., `SELECT s.row_to_json FROM sales s`) this only passes that table's own row, but built-in or user-defined functions that take a row type can still be called this way. Least-privilege database roles and `REVOKE EXECUTE` on sensitive functions remain essential.
 - **Semantic Abuse of Authorized Tools:** If an authenticated user/agent has legitimate RBAC permission to call a tool with valid syntax and non-secret arguments, semantic misuse (e.g., querying an allowed table for business-unintended reasons) requires upstream RLS and business-logic controls.
 
 ---
