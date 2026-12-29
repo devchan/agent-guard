@@ -130,6 +130,54 @@ networkPolicy:
   `networkPolicy.metricsIngress.from`.
 - The example policy no longer has `tenant-bench`.
 
+## Upstream Database Least-Privilege Hardening
+
+Gateway SQL AST inspection is **defense-in-depth**. It must never be the sole
+protection for tenant data: the gateway does not parse SQL the way your database
+does, and `allowed_sql_tables` is not a database permission.
+
+Every database account used by an upstream MCP server **MUST** be:
+
+- read-only: `NOSUPERUSER`, with no write or DDL privileges;
+- restricted to only the tenant's own tables;
+- subject to row-level security (RLS) on any table shared between tenants.
+
+The chart cannot enforce this. Set it up in the database, one account per
+tenant. A PostgreSQL starting point follows; the database, schema, table and
+role names are placeholders, so adapt and test it against your own database:
+
+```sql
+CREATE ROLE mcp_tenant_a LOGIN
+  NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+
+-- PUBLIC can create temporary tables by default, and before PostgreSQL 15
+-- can also create objects in schema public. This affects every role.
+REVOKE TEMPORARY ON DATABASE appdb FROM PUBLIC;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+
+GRANT CONNECT ON DATABASE appdb TO mcp_tenant_a;
+GRANT USAGE ON SCHEMA public TO mcp_tenant_a;
+GRANT SELECT ON sales, orders_a, reports_a TO mcp_tenant_a;
+
+-- Shared tables only: bind the policy to the role, not to a session setting
+-- that a query could change.
+ALTER TABLE shared_orders ENABLE ROW LEVEL SECURITY;
+CREATE POLICY mcp_tenant_a_read ON shared_orders
+  FOR SELECT TO mcp_tenant_a USING (tenant_id = 'tenant-a');
+GRANT SELECT ON shared_orders TO mcp_tenant_a;
+```
+
+Enabling RLS denies rows to every non-owner role that has no matching policy, so
+add policies for the other users of a shared table first.
+
+Also check that the account:
+
+- does not own any table and is not a member of another role that widens its
+  access (table owners bypass RLS);
+- cannot run `SECURITY DEFINER` functions that read or write other data;
+- cannot read other tenants' data through views, which by default run with the
+  view owner's privileges.
+
 ## Roll back
 
 `helm -n agent-guard rollback agent-guard <revision>` restores the previous
@@ -142,6 +190,7 @@ These come from the gateway itself and cannot be fixed by the chart.
 
 | Limitation | Effect | Mitigation |
 |---|---|---|
+| SQL inspection is defense-in-depth, not a database permission boundary | A query the inspector misjudges runs with all the upstream account's privileges | Use a read-only, per-tenant account plus RLS on shared tables ([hardening](#upstream-database-least-privilege-hardening)); never rely on the gateway alone |
 | Audit log is a local file, here in an `emptyDir` | Lost on rollout, eviction, drain or scale down | Set `auditSink.url`, or ship it with a sidecar (`extraContainers`), before relying on it |
 | One hash chain per pod | No single global chain | Verify each pod's file separately |
 | No log rotation | `auditData.sizeLimit` eventually evicts the pod | Monitor size |
