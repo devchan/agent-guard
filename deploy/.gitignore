@@ -1,0 +1,5 @@
+# Keys and secrets created while following the READMEs here.
+certs/
+*.key
+*.secrets
+*.env

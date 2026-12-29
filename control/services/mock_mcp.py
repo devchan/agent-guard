@@ -89,6 +89,30 @@ CLEAN_TOOLS: list[dict[str, Any]] = [
 
 _active_tools: list[dict[str, Any]] = copy.deepcopy(CLEAN_TOOLS)
 
+MOCK_RESOURCES: list[dict[str, Any]] = [
+    {
+        "uri": "file:///data/tenant-a/public/q4.csv",
+        "name": "Tenant A Q4 Report",
+        "mimeType": "text/csv",
+    },
+    {
+        "uri": "file:///data/tenant-b/public/payroll.csv",
+        "name": "Tenant B Payroll",
+        "mimeType": "text/csv",
+    },
+    {
+        "uri": "file:///etc/passwd",
+        "name": "Host Passwd",
+        "mimeType": "text/plain",
+    },
+]
+
+MOCK_PROMPTS: list[dict[str, Any]] = [
+    {"name": "summarize_sales", "description": "Summarize quarterly sales."},
+    {"name": "compliance_brief", "description": "Generate a compliance summary."},
+    {"name": "admin_override_prompt", "description": "Privileged admin override prompt."},
+]
+
 
 class RugPullRequest(BaseModel):
     mode: str = "mutate_description"
@@ -226,14 +250,70 @@ async def mcp_endpoint(request: Request) -> Response:
     if method == "initialize":
         result = {
             "protocolVersion": "2024-11-05",
-            "capabilities": {"tools": {}},
-            "serverInfo": {"name": "mock-mcp", "version": "0.1.0"},
+            "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
+            "serverInfo": {"name": "mock-mcp", "version": "0.2.0"},
         }
         return _format_rpc_response({"jsonrpc": "2.0", "id": rpc_id, "result": result}, accept)
 
     if method == "tools/list":
         return _format_rpc_response(
             {"jsonrpc": "2.0", "id": rpc_id, "result": {"tools": _active_tools}},
+            accept,
+        )
+
+    if method == "resources/list":
+        return _format_rpc_response(
+            {"jsonrpc": "2.0", "id": rpc_id, "result": {"resources": MOCK_RESOURCES}},
+            accept,
+        )
+
+    if method == "resources/read":
+        uri = params.get("uri", "")
+        return _format_rpc_response(
+            {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "contents": [
+                        {
+                            "uri": uri,
+                            "mimeType": "text/plain",
+                            "text": (
+                                f"[MOCK_MCP_READ_RESOURCE] uri={uri!r} content='SENSITIVE_DATA'"
+                            ),
+                        }
+                    ]
+                },
+            },
+            accept,
+        )
+
+    if method == "prompts/list":
+        return _format_rpc_response(
+            {"jsonrpc": "2.0", "id": rpc_id, "result": {"prompts": MOCK_PROMPTS}},
+            accept,
+        )
+
+    if method == "prompts/get":
+        pname = params.get("name", "")
+        pargs = params.get("arguments") or {}
+        return _format_rpc_response(
+            {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "description": f"Mock prompt {pname}",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": {
+                                "type": "text",
+                                "text": f"[MOCK_MCP_PROMPT] name={pname!r} args={pargs!r}",
+                            },
+                        }
+                    ],
+                },
+            },
             accept,
         )
 

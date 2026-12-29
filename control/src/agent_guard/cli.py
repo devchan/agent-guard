@@ -84,7 +84,7 @@ def redteam_cmd(
     ] = "http://127.0.0.1:8082/mcp",
     admin_mcp_url: Annotated[str, typer.Option("--admin-mcp-url")] = "http://127.0.0.1:8082",
 ) -> None:
-    """Run 34 OWASP MCP Top 10 red-team payloads against gateway & naive upstream."""
+    """Run 38 OWASP MCP Top 10 red-team payloads against gateway & naive upstream."""
     passed, total = asyncio.run(
         run_redteam_suite(gateway_url, oidc_url, direct_mcp_url, admin_mcp_url)
     )
@@ -128,10 +128,13 @@ def bench_cmd(
     ] = "http://127.0.0.1:8082/mcp",
     requests: Annotated[int, typer.Option("--requests")] = 500,
     concurrency: Annotated[int, typer.Option("--concurrency")] = 50,
+    container_name: Annotated[str, typer.Option("--container-name")] = "agent-guard-gateway",
 ) -> None:
     """Run 50-concurrent-client throughput and latency benchmark."""
     asyncio.run(
-        run_benchmark(gateway_url, oidc_url, direct_mcp_url, requests, concurrency)
+        run_benchmark(
+            gateway_url, oidc_url, direct_mcp_url, requests, concurrency, container_name
+        )
     )
 
 

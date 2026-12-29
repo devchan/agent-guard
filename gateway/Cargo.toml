@@ -3,6 +3,14 @@ name = "agent-guard-gateway"
 version = "0.1.0"
 edition = "2021"
 
+[[bin]]
+name = "agent-guard-gateway"
+path = "src/main.rs"
+
+[[bin]]
+name = "fast-mock-mcp"
+path = "src/bin/fast_mock_mcp.rs"
+
 [dependencies]
 axum = "0.7"
 bytes = "1"

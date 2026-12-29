@@ -40,6 +40,12 @@ tenants:
   tenant-a:
     allowed_path_prefixes:
       - /data/tenant-a/public
+    allowed_resource_uri_prefixes:
+      - file:///data/tenant-a/public
+      - db://tenant-a/
+    allowed_prompts:
+      - summarize_sales
+      - compliance_brief
     allowed_email_domains:
       - acme-a.com
       - partner-a.org
@@ -52,6 +58,10 @@ tenants:
         allowed_tools:
           - query_db
           - read_file
+        allowed_resource_uri_prefixes:
+          - file:///data/tenant-a/public
+        allowed_prompts:
+          - summarize_sales
       analyst:
         allowed_tools:
           - query_db
@@ -60,15 +70,27 @@ tenants:
           - send_email
           - initiate_payment
           - delete_record
+        allowed_resource_uri_prefixes:
+          - file:///data/tenant-a/public
+          - db://tenant-a/
+        allowed_prompts:
+          - summarize_sales
+          - compliance_brief
       approver:
         allowed_tools:
           - query_db
           - read_file
+        allowed_resource_uri_prefixes:
+          - file:///data/tenant-a/public
         can_approve_hitl: true
 
   tenant-b:
     allowed_path_prefixes:
       - /data/tenant-b/public
+    allowed_resource_uri_prefixes:
+      - file:///data/tenant-b/public
+    allowed_prompts:
+      - summarize_sales
     allowed_email_domains:
       - globex-b.com
     allowed_sql_tables:
@@ -81,6 +103,10 @@ tenants:
           - read_file
           - fetch_inbox
           - send_email
+        allowed_resource_uri_prefixes:
+          - file:///data/tenant-b/public
+        allowed_prompts:
+          - summarize_sales
       approver:
         allowed_tools:
           - query_db
@@ -94,6 +120,10 @@ tenants:
     subject_token_budget: 100000000
     allowed_path_prefixes:
       - /data/tenant-bench/public
+    allowed_resource_uri_prefixes:
+      - file:///data/tenant-bench/public
+    allowed_prompts:
+      - summarize_sales
     allowed_email_domains:
       - bench.local
     allowed_sql_tables:
@@ -104,3 +134,7 @@ tenants:
           - query_db
           - read_file
           - fetch_inbox
+        allowed_resource_uri_prefixes:
+          - file:///data/tenant-bench/public
+        allowed_prompts:
+          - summarize_sales

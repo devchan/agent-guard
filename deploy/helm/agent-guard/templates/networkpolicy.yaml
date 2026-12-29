@@ -1,0 +1,51 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $egress := .Values.networkPolicy.egress }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "agent-guard.fullname" . }}
+  labels:
+    {{- include "agent-guard.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "agent-guard.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  {{- if .Values.networkPolicy.ingress.from }}
+  ingress:
+    - from:
+        {{- toYaml .Values.networkPolicy.ingress.from | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: 8080
+  {{- else }}
+  ingress: []
+  {{- end }}
+  egress:
+    {{- /* An egress rule with no "to" would allow every destination, so skip it. */}}
+    {{- if $egress.dns.to }}
+    - to:
+        {{- toYaml $egress.dns.to | nindent 8 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- end }}
+    {{- range $name := list "redis" "oidc" "upstream" "otlp" }}
+    {{- $rule := index $egress $name }}
+    {{- if $rule.to }}
+    # {{ $name }}
+    - to:
+        {{- toYaml $rule.to | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ required (printf "networkPolicy.egress.%s.port is required" $name) $rule.port }}
+    {{- end }}
+    {{- end }}
+    {{- with $egress.extra }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

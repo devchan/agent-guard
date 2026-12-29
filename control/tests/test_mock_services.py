@@ -114,3 +114,38 @@ def test_mock_mcp_sse_and_tool_call() -> None:
     assert sse.status_code == 200
     assert sse.headers["content-type"].startswith("text/event-stream")
     assert "MOCK_MCP_EXECUTED_SQL" in sse.text
+
+
+def test_mock_mcp_resources_and_prompts() -> None:
+    client = TestClient(mcp_app)
+    res_list = client.post("/mcp", json={"jsonrpc": "2.0", "id": 10, "method": "resources/list"})
+    assert res_list.status_code == 200
+    assert len(res_list.json()["result"]["resources"]) >= 3
+
+    res_read = client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "resources/read",
+            "params": {"uri": "file:///data/tenant-a/public/q4.csv"},
+        },
+    )
+    assert res_read.status_code == 200
+    assert "MOCK_MCP_READ_RESOURCE" in res_read.json()["result"]["contents"][0]["text"]
+
+    pr_list = client.post("/mcp", json={"jsonrpc": "2.0", "id": 12, "method": "prompts/list"})
+    assert pr_list.status_code == 200
+    assert len(pr_list.json()["result"]["prompts"]) >= 3
+
+    pr_get = client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "prompts/get",
+            "params": {"name": "summarize_sales", "arguments": {"quarter": "Q4"}},
+        },
+    )
+    assert pr_get.status_code == 200
+    assert "MOCK_MCP_PROMPT" in pr_get.json()["result"]["messages"][0]["content"]["text"]

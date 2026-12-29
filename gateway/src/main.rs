@@ -6,6 +6,7 @@ use agent_guard_gateway::auth::JwksVerifier;
 use agent_guard_gateway::circuit_breaker::{CircuitBreaker, RedisStateStore};
 use agent_guard_gateway::config::GatewayConfig;
 use agent_guard_gateway::hitl::HitlGate;
+use agent_guard_gateway::metrics::MetricsRegistry;
 use agent_guard_gateway::policy::PolicyEngine;
 use agent_guard_gateway::proxy::{build_router, AppState};
 use agent_guard_gateway::schema_pin::SchemaPinGuard;
@@ -70,6 +71,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         upstream_mcp_url: cfg.upstream_mcp_url.clone(),
         max_body_bytes,
         cors_allowed_origins: cfg.cors_allowed_origins.clone(),
+        metrics: MetricsRegistry::new(),
+        metrics_bearer_token: cfg.metrics_bearer_token.clone(),
     };
 
     let app = build_router(state);

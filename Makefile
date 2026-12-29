@@ -1,4 +1,4 @@
-.PHONY: up down logs test-rust test-python test redteam demo bench verify-log compliance clean
+.PHONY: up down logs test-rust test-python test redteam demo bench bench-fast verify-log compliance clean
 
 AUDIT_SECRET ?= dev-super-secret-audit-hmac-key-change-in-prod
 
@@ -7,7 +7,7 @@ up:
 	docker compose up -d --build --wait
 
 down:
-	docker compose down -v
+	docker compose --profile bench-fast down -v
 
 logs:
 	docker compose logs -f
@@ -28,6 +28,11 @@ demo:
 
 bench:
 	cd control && uv run agent-guard bench
+
+bench-fast:
+	mkdir -p audit-data && chmod 777 audit-data
+	docker compose --profile bench-fast up -d --build --wait fast-mock-mcp gateway-fast
+	cd control && uv run agent-guard bench --gateway-url http://127.0.0.1:8084/mcp --direct-mcp-url http://127.0.0.1:8083/mcp --container-name agent-guard-gateway-fast --requests 1000 --concurrency 50
 
 verify-log:
 	cd control && AUDIT_HMAC_SECRET=$(AUDIT_SECRET) uv run agent-guard verify-log ../audit-data/audit.jsonl

@@ -6,15 +6,18 @@
   - `src/canonical.rs` — Deterministic canonical JSON & SHA-256 helpers (must match Python `json.dumps(..., sort_keys=True, separators=(",", ":"), ensure_ascii=False)`).
   - `src/auth.rs` — Zero-trust OIDC JWKS fetcher & `RS256`-only JWT verifier + tenant context extraction.
   - `src/schema_pin.rs` — OWASP MCP03 schema pinning against `policies/tools.lock.json` & live rug-pull guard.
-  - `src/policy.rs` — Fail-closed body size cap, YAML RBAC/ABAC engine, `sqlparser` AST SQL inspector, path traversal jail, outbound email/secret exfiltration guard.
-  - `src/circuit_breaker.rs` — Redis-backed tenant-namespaced session binding, sliding-window rate limiter, consecutive loop detector, and token/cost budget ceiling.
+  - `src/metrics.rs` — Prometheus `/metrics` exposition (`0.0.4`) with optional constant-time SHA-256 `METRICS_BEARER_TOKEN` auth.
+  - `src/policy.rs` — Fail-closed body size cap, YAML RBAC/ABAC engine (`tools/*`, `resources/*`, `prompts/*`), `sqlparser` AST SQL inspector, path & resource URI traversal jails, outbound email/secret exfiltration guard.
+  - `src/circuit_breaker.rs` — Redis-backed tenant-namespaced session binding, single-RTT atomic Lua rate limiter, loop detector, and token/cost budget ceiling.
   - `src/hitl.rs` — High-risk tool pause (`PENDING_APPROVAL`), HMAC-signed `approval_id`, four-eyes approval/denial endpoints.
   - `src/audit.rs` — Append-only SHA-256 + HMAC-SHA256 chained JSONL audit logger & OTLP/SIEM JSON telemetry emitter.
   - `src/proxy.rs` — Axum HTTP/SSE JSON-RPC 2.0 proxy handlers.
+  - `src/bin/fast_mock_mcp.rs` — Lightweight Rust mock MCP server for `make bench-fast`.
+- `deploy/` — Production Helm v3 chart, real OIDC IdP templates (Okta, Entra ID, Keycloak, Auth0), and TLS 1.3 + mTLS Nginx config.
 - `control/` — Python 3.12+ (`uv`) Control, Red-Team, Benchmarking & Governance Plane.
   - `services/mock_oidc.py` — Ephemeral `RS256` OIDC provider (`/.well-known/jwks.json`, `/token`).
   - `services/mock_mcp.py` — Naive upstream MCP JSON-RPC 2.0 server with `/admin/simulate-rug-pull` & `/admin/reset`.
-  - `src/agent_guard/` — CLI (`agent-guard`), log chain verifier, 34-payload OWASP MCP Top 10 red-team harness, 6 attack-vs-fix demos, async load/latency benchmarker, and NIST AI RMF + EU AI Act compliance mapper.
+  - `src/agent_guard/` — CLI (`agent-guard`), log chain verifier, 38-payload OWASP MCP Top 10:2025 red-team harness, 6 attack-vs-fix demos, async load/latency benchmarker (`bench` + `bench-fast`), and NIST AI RMF + EU AI Act compliance mapper.
 - `policies/` — `default.yaml` (declarative per-tenant/role policy) & `tools.lock.json` (canonical tool SHA-256 pins).
 - `reports/` — Generated compliance reports (`compliance.md`).
 
@@ -44,3 +47,4 @@
 - [x] **Milestone 3:** Distributed Redis circuit breaker, tenant-scoped HITL gate, HMAC hash-chained audit logger, OTLP/SIEM telemetry + integration tests.
 - [x] **Milestone 4:** Control Plane CLI (`verify-log`, `approve`, `redteam`, `demo`, `bench`, `compliance-report`), 30+ red-team payloads, 6 demos, benchmarker + Python tests.
 - [x] **Milestone 5:** Multi-stage Dockerfiles, `Makefile`, `.github/workflows/ci.yml`, live E2E verification, and `README.md`.
+- [x] **v2.0 Upgrade:** MCP `resources/*` & `prompts/*` enforcement, Prometheus `/metrics`, `fast-mock-mcp` + `bench-fast` (`0.00 ms` p50 overhead, `7.023 MiB` RSS), 38-payload red-team suite, Helm v3 chart, OIDC IdP templates, and TLS 1.3 mTLS config.

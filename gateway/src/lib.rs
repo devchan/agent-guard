@@ -4,6 +4,7 @@ pub mod canonical;
 pub mod circuit_breaker;
 pub mod config;
 pub mod hitl;
+pub mod metrics;
 pub mod policy;
 pub mod proxy;
 pub mod schema_pin;

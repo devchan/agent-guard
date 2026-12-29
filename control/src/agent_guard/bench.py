@@ -21,7 +21,10 @@ class BenchResult:
     gateway_p50_ms: float
     gateway_p95_ms: float
     gateway_p99_ms: float
+    direct_rps: float
     direct_p50_ms: float
+    direct_p95_ms: float
+    direct_p99_ms: float
     overhead_p50_ms: float
     gateway_rss_mb: str
 
@@ -33,10 +36,10 @@ def _quantile(sorted_vals: list[float], q: float) -> float:
     return sorted_vals[idx]
 
 
-def _get_gateway_rss_mb() -> str:
+def _get_gateway_rss_mb(container_name: str = "agent-guard-gateway") -> str:
     try:
         out = subprocess.check_output(
-            ["docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", "agent-guard-gateway"],
+            ["docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", container_name],
             stderr=subprocess.DEVNULL,
             text=True,
             timeout=3,
@@ -70,6 +73,9 @@ async def _run_load(
                 t0 = time.perf_counter()
                 resp = await client.post(url, headers=headers, json=payload)
                 resp.raise_for_status()
+                data = resp.json()
+                if "result" not in data:
+                    raise RuntimeError(f"JSON-RPC error response: {data}")
                 latencies_ms.append((time.perf_counter() - t0) * 1000.0)
 
         t_start = time.perf_counter()
@@ -85,6 +91,7 @@ async def run_benchmark(
     direct_mcp_url: str,
     total_requests: int = 500,
     concurrency: int = 50,
+    container_name: str = "agent-guard-gateway",
 ) -> BenchResult:
     async with httpx.AsyncClient(timeout=10.0) as client:
         tok_resp = await client.post(
@@ -109,7 +116,7 @@ async def run_benchmark(
     await _run_load(direct_mcp_url, {"Content-Type": "application/json"}, 20, 10)
 
     gw_lats, gw_rps = await _run_load(gateway_url, gw_headers, total_requests, concurrency)
-    direct_lats, _ = await _run_load(
+    direct_lats, direct_rps = await _run_load(
         direct_mcp_url, {"Content-Type": "application/json"}, total_requests, concurrency
     )
 
@@ -117,8 +124,10 @@ async def run_benchmark(
     gw_p95 = _quantile(gw_lats, 0.95)
     gw_p99 = _quantile(gw_lats, 0.99)
     direct_p50 = statistics.median(direct_lats)
+    direct_p95 = _quantile(direct_lats, 0.95)
+    direct_p99 = _quantile(direct_lats, 0.99)
     overhead_p50 = max(0.0, gw_p50 - direct_p50)
-    rss = _get_gateway_rss_mb()
+    rss = _get_gateway_rss_mb(container_name)
 
     res = BenchResult(
         total_requests=total_requests,
@@ -127,7 +136,10 @@ async def run_benchmark(
         gateway_p50_ms=gw_p50,
         gateway_p95_ms=gw_p95,
         gateway_p99_ms=gw_p99,
+        direct_rps=direct_rps,
         direct_p50_ms=direct_p50,
+        direct_p95_ms=direct_p95,
+        direct_p99_ms=direct_p99,
         overhead_p50_ms=overhead_p50,
         gateway_rss_mb=rss,
     )
@@ -141,7 +153,11 @@ async def run_benchmark(
     table.add_row("Gateway p50 Latency", f"{res.gateway_p50_ms:.2f} ms")
     table.add_row("Gateway p95 Latency", f"{res.gateway_p95_ms:.2f} ms")
     table.add_row("Gateway p99 Latency", f"{res.gateway_p99_ms:.2f} ms")
-    table.add_row("Direct Mock MCP p50", f"{res.direct_p50_ms:.2f} ms")
+    table.add_row("Direct Upstream Throughput", f"{res.direct_rps:.1f} req/s")
+    table.add_row("Direct Upstream p50", f"{res.direct_p50_ms:.2f} ms")
+    table.add_row(
+        "Direct Upstream p95 / p99", f"{res.direct_p95_ms:.2f} / {res.direct_p99_ms:.2f} ms"
+    )
     table.add_row("Net Proxy Overhead (p50)", f"{res.overhead_p50_ms:.2f} ms")
     table.add_row("Gateway RSS Memory", res.gateway_rss_mb)
     console.print(table)

@@ -1,0 +1,163 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "agent-guard.fullname" . }}
+  labels:
+    {{- include "agent-guard.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "agent-guard.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        # Policy and pins are read only at startup, so a change must roll the pods.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "agent-guard.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: {{ include "agent-guard.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: BIND_ADDR
+              value: "0.0.0.0:8080"
+            - name: UPSTREAM_MCP_URL
+              value: {{ required "config.upstreamMcpUrl is required" .Values.config.upstreamMcpUrl | quote }}
+            - name: OIDC_JWKS_URL
+              value: {{ required "config.oidc.jwksUrl is required" .Values.config.oidc.jwksUrl | quote }}
+            - name: OIDC_ISSUER
+              value: {{ required "config.oidc.issuer is required" .Values.config.oidc.issuer | quote }}
+            - name: OIDC_AUDIENCE
+              value: {{ required "config.oidc.audience is required" .Values.config.oidc.audience | quote }}
+            - name: POLICY_PATH
+              value: /app/policies/default.yaml
+            - name: TOOLS_LOCK_PATH
+              value: /app/policies/tools.lock.json
+            - name: AUDIT_LOG_PATH
+              value: /app/audit-data/audit.jsonl
+            - name: AUDIT_FAIL_CLOSED
+              value: {{ .Values.config.auditFailClosed | quote }}
+            - name: MAX_BODY_BYTES
+              # int64 stops Helm rendering large numbers in scientific notation.
+              value: {{ .Values.config.maxBodyBytes | int64 | quote }}
+            {{- with .Values.config.corsAllowedOrigins }}
+            - name: CORS_ALLOWED_ORIGINS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with .Values.config.otlpHttpEndpoint }}
+            - name: OTLP_HTTP_ENDPOINT
+              value: {{ . | quote }}
+            {{- end }}
+            - name: OTLP_STDOUT
+              value: {{ .Values.config.otlpStdout | quote }}
+            - name: RUST_LOG
+              value: {{ .Values.config.rustLog | quote }}
+            - name: GATEWAY_INSTANCE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- range $key := list "AUDIT_HMAC_SECRET" "HITL_HMAC_SECRET" "REDIS_URL" "METRICS_BEARER_TOKEN" }}
+            - name: {{ $key }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "agent-guard.secretName" $ }}
+                  key: {{ $key }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          # /health is static: it does not check Redis, the IdP or the upstream.
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: policies
+              mountPath: /app/policies
+              readOnly: true
+            - name: audit-data
+              mountPath: /app/audit-data
+        {{- with .Values.extraContainers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      volumes:
+        - name: policies
+          configMap:
+            name: {{ include "agent-guard.fullname" . }}-policies
+        - name: audit-data
+          emptyDir:
+            {{- with .Values.auditData.sizeLimit }}
+            sizeLimit: {{ . }}
+            {{- else }} {}
+            {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

@@ -26,6 +26,7 @@ pub struct GatewayConfig {
     pub otlp_http_endpoint: Option<String>,
     pub otlp_stdout: bool,
     pub cors_allowed_origins: Vec<String>,
+    pub metrics_bearer_token: Option<String>,
     pub max_body_bytes: usize,
     pub schema_verify_ttl_ms: u64,
     pub jwks_cache_ttl_secs: u64,
@@ -77,6 +78,11 @@ impl GatewayConfig {
             })
             .unwrap_or_default();
 
+        let metrics_bearer_token = env::var("METRICS_BEARER_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         let instance_id = env_or(
             "GATEWAY_INSTANCE_ID",
             &uuid::Uuid::new_v4().simple().to_string(),
@@ -100,6 +106,7 @@ impl GatewayConfig {
             otlp_http_endpoint,
             otlp_stdout,
             cors_allowed_origins,
+            metrics_bearer_token,
             max_body_bytes,
             schema_verify_ttl_ms,
             jwks_cache_ttl_secs,

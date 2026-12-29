@@ -1,0 +1,32 @@
+agent-guard {{ .Chart.AppVersion }} installed as {{ include "agent-guard.fullname" . }} in namespace {{ .Release.Namespace }}.
+
+Check it:
+  kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "agent-guard.fullname" . }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "agent-guard.fullname" . }} 8080:{{ .Values.service.port }}
+  curl -fsS http://127.0.0.1:8080/health
+
+/health does not check Redis, the IdP or the upstream. Send one authenticated
+tools/list and one tools/call before calling the rollout good.
+
+After rotating values in Secret {{ .Values.existingSecret }}, restart the pods:
+  kubectl -n {{ .Release.Namespace }} rollout restart deploy/{{ include "agent-guard.fullname" . }}
+
+Before production:
+  * The audit log is in an emptyDir and is deleted with the pod. Ship it off-pod.
+{{- if contains "idp.example.com" .Values.config.oidc.jwksUrl }}
+  * You are using placeholder OIDC endpoints (idp.example.com). Set config.oidc.*.
+{{- end }}
+{{- if not .Values.policy.defaultYaml }}
+  * You are running the EXAMPLE policy (tenant-a, tenant-b). Set policy.defaultYaml.
+{{- end }}
+{{- if not .Values.policy.toolsLockJson }}
+  * You are running tool pins for the MOCK upstream. Set policy.toolsLockJson.
+{{- end }}
+{{- if not .Values.networkPolicy.enabled }}
+  * NetworkPolicy is disabled: any pod can reach the gateway directly.
+{{- end }}
+  * The Service is plain HTTP. Terminate TLS/mTLS in front of it (deploy/tls/).
+{{- if .Values.serviceMonitor.enabled }}
+  * ServiceMonitor is enabled: ensure Prometheus Operator CRDs are installed and
+    Prometheus has permission to read Secret {{ include "agent-guard.secretName" . }}.
+{{- end }}

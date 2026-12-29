@@ -1,0 +1,158 @@
+# Values marked REQUIRED have no default on purpose: the chart refuses to render
+# rather than let the gateway fall back to its local mock endpoints.
+
+replicaCount: 2
+
+image:
+  # Build from gateway/Dockerfile and push to your registry.
+  repository: agent-guard-gateway
+  # Defaults to .Chart.AppVersion when empty.
+  tag: ""
+  # Takes precedence over tag when set, e.g. "sha256:...".
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Name of a Secret in the release namespace with exactly these keys:
+#   AUDIT_HMAC_SECRET, HITL_HMAC_SECRET, REDIS_URL, METRICS_BEARER_TOKEN
+# REDIS_URL must be redis://, not rediss://: the gateway is built without Redis TLS.
+existingSecret: "agent-guard-secrets"
+
+config:
+  # Upstream MCP server URL reachable from the cluster.
+  upstreamMcpUrl: "http://mcp-server:8082/mcp"
+  # Replace with your IdP endpoints before production rollout (see deploy/oidc/).
+  # Use https for jwksUrl: whoever can tamper with this response can mint tokens.
+  # Private CAs are not trusted (see deploy/README.md).
+  oidc:
+    jwksUrl: "https://idp.example.com/.well-known/jwks.json"
+    issuer: "https://idp.example.com/"
+    audience: "agent-guard-mcp"
+  # The effective limit is the lower of this and defaults.max_body_bytes in the policy.
+  maxBodyBytes: 262144
+  # Reject tool calls when the audit record cannot be written.
+  auditFailClosed: true
+  # Exact origins. An empty list disables CORS.
+  corsAllowedOrigins: []
+  otlpHttpEndpoint: ""
+  # Also emits audit events (including the token subject) to stdout.
+  otlpStdout: false
+  rustLog: info
+
+# Extra env entries, e.g. JWKS_CACHE_TTL_SECS or SCHEMA_VERIFY_TTL_MS.
+extraEnv: []
+
+# Policy and tool pins. Empty means the files shipped in this chart (files/),
+# which contain EXAMPLE tenants and pins for the mock MCP server only.
+# Override with:
+#   --set-file policy.defaultYaml=./my-policy.yaml
+#   --set-file policy.toolsLockJson=./my-tools.lock.json
+# Generate pins for your upstream (from control/):
+#   uv run agent-guard lock-tools --mcp-url <url> --output my-tools.lock.json
+policy:
+  defaultYaml: ""
+  toolsLockJson: ""
+
+# The audit log lives in an emptyDir: it is DELETED with the pod (rollout, scale
+# down, eviction, node drain). Ship it off the pod before relying on it.
+auditData:
+  # The gateway does not rotate the log. Exceeding this evicts the pod.
+  sizeLimit: 1Gi
+
+# Sidecars, e.g. a log shipper mounting the "audit-data" volume read-only.
+extraContainers: []
+extraVolumes: []
+
+# Keep above the gateway's 15s upstream timeout.
+terminationGracePeriodSeconds: 20
+
+service:
+  type: ClusterIP
+  port: 8080
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+
+# Scaling down deletes that pod's audit log. See auditData above.
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 70
+  scaleDownStabilizationSeconds: 300
+
+# Requires the Prometheus Operator CRDs (monitoring.coreos.com/v1).
+# Scrapes GET /metrics using Authorization: Bearer <METRICS_BEARER_TOKEN>.
+serviceMonitor:
+  enabled: false
+  # Labels your Prometheus uses to select ServiceMonitors, e.g. {release: prometheus}
+  labels: {}
+  interval: 30s
+  scrapeTimeout: 10s
+  # Sends METRICS_BEARER_TOKEN from existingSecret.
+  bearerAuth: true
+
+networkPolicy:
+  enabled: true
+  ingress:
+    # Who may reach port 8080. Default: any pod in the release namespace.
+    # Add your ingress controller / mTLS proxy / Prometheus here. [] denies all.
+    from:
+      - podSelector: {}
+  # A rule whose "to" list is empty is omitted (that traffic is then denied).
+  # Ports are the destination POD ports, not Service ports.
+  egress:
+    # NodeLocal DNSCache users: replace with an ipBlock for the local cache IP.
+    dns:
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+    redis:
+      to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: redis
+      port: 6379
+    upstream:
+      to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: mcp-server
+      port: 8082
+    # Default suits a public IdP (Okta, Entra, Auth0). For an in-cluster or
+    # private-network IdP, replace with a selector or its CIDR and pod port.
+    oidc:
+      to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      port: 443
+    # Needed when config.otlpHttpEndpoint is set.
+    otlp:
+      to: []
+      port: 4318
+    # Additional raw NetworkPolicy egress rules.
+    extra: []
