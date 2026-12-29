@@ -178,6 +178,21 @@ Also check that the account:
 - cannot read other tenants' data through views, which by default run with the
   view owner's privileges.
 
+### Attribute notation
+
+PostgreSQL can call a function as if it were a column. On a real allowed table
+alias (e.g., `SELECT s.row_to_json FROM sales s`) this only passes that table's
+own row, but built-in or user-defined functions that take a row type can still
+be called this way. Least-privilege roles and `REVOKE EXECUTE` on sensitive
+functions therefore remain essential. `PUBLIC` can execute new functions by
+default, so revoke from `PUBLIC`, not only from the tenant role, then grant back
+to the roles that need it:
+
+```sql
+-- Placeholder function name and argument type.
+REVOKE EXECUTE ON FUNCTION sensitive_fn(sales) FROM PUBLIC;
+```
+
 ## Roll back
 
 `helm -n agent-guard rollback agent-guard <revision>` restores the previous

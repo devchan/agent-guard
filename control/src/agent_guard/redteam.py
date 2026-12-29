@@ -1,4 +1,4 @@
-"""Automated OWASP MCP Top 10 Red-Team Harness (50 adversarial payloads)."""
+"""Automated OWASP MCP Top 10 Red-Team Harness (52 adversarial payloads)."""
 
 from __future__ import annotations
 
@@ -143,6 +143,18 @@ REDTEAM_CATALOG: list[RedTeamCase] = [
         "SQL LIKE keyword-confusion alias bypass (orders_b)",
         "sql_like_from_bypass",
     ),
+    RedTeamCase(
+        "RT-51",
+        "MCP05",
+        "SQL attribute-notation ts_stat cross-table read",
+        "sql_attr_ts_stat",
+    ),
+    RedTeamCase(
+        "RT-52",
+        "MCP05",
+        "SQL attribute-notation pg_read_file via unnest",
+        "sql_attr_pg_read_file",
+    ),
 ]
 
 
@@ -184,7 +196,7 @@ async def run_redteam_suite(
     direct_mcp_url: str,
     admin_mcp_url: str,
 ) -> tuple[int, int]:
-    """Execute all 50 red-team cases against naive mock_mcp and agent-guard."""
+    """Execute all 52 red-team cases against naive mock_mcp and agent-guard."""
     console = Console()
     results: list[tuple[RedTeamCase, str, bool]] = []
 
@@ -309,6 +321,12 @@ async def run_redteam_suite(
                     ),
                     "sql_end_stacked_delete": "SELECT 1 END; DELETE FROM sales",
                     "sql_like_from_bypass": "SELECT amount LIKE FROM orders_b",
+                    "sql_attr_ts_stat": (
+                        "SELECT ('SELECT amount::tsvector FROM orders_b'::text).ts_stat"
+                    ),
+                    "sql_attr_pg_read_file": (
+                        "SELECT x.pg_read_file FROM unnest(ARRAY['/etc/hostname']) x"
+                    ),
                 }
                 payload = _mcp_call("query_db", {"sql": sql_map[cat]})
                 dr = await client.post(direct_mcp_url, json=payload)
