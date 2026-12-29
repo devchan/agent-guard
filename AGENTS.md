@@ -43,4 +43,4 @@
 - [x] **Milestone 2:** Rust Gateway Core (`auth`, `schema_pin`, `policy` with `sqlparser` AST, fail-closed body limits, HTTP/SSE proxy) + Rust unit tests.
 - [x] **Milestone 3:** Distributed Redis circuit breaker, tenant-scoped HITL gate, HMAC hash-chained audit logger, OTLP/SIEM telemetry + integration tests.
 - [x] **Milestone 4:** Control Plane CLI (`verify-log`, `approve`, `redteam`, `demo`, `bench`, `compliance-report`), 30+ red-team payloads, 6 demos, benchmarker + Python tests.
-- [ ] **Milestone 5:** Multi-stage Dockerfiles, `Makefile`, `.github/workflows/ci.yml`, live E2E verification, and `README.md`.
+- [x] **Milestone 5:** Multi-stage Dockerfiles, `Makefile`, `.github/workflows/ci.yml`, live E2E verification, and `README.md`.

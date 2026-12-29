@@ -66,6 +66,13 @@ pub trait StateStore: Send + Sync {
         val: &'a str,
         ttl_secs: u64,
     ) -> BoxFuture<'a, Result<bool, StateError>>;
+    fn compare_and_set_ex<'a>(
+        &'a self,
+        key: &'a str,
+        expected_val: &'a str,
+        new_val: &'a str,
+        ttl_secs: u64,
+    ) -> BoxFuture<'a, Result<bool, StateError>>;
     fn check_rate_limit<'a>(
         &'a self,
         key: &'a str,
@@ -105,6 +112,19 @@ impl RedisStateStore {
         Ok(Self { conn })
     }
 }
+
+const CAS_LUA: &str = r#"
+local key = KEYS[1]
+local expected = ARGV[1]
+local new_val = ARGV[2]
+local ttl_sec = tonumber(ARGV[3])
+local cur = redis.call('GET', key)
+if cur ~= expected then
+  return 0
+end
+redis.call('SET', key, new_val, 'EX', ttl_sec)
+return 1
+"#;
 
 const RATE_LIMIT_LUA: &str = r#"
 local key = KEYS[1]
@@ -204,6 +224,28 @@ impl StateStore for RedisStateStore {
                 .await
                 .map_err(|e| StateError::StoreUnavailable(e.to_string()))?;
             Ok(res.is_some())
+        })
+    }
+
+    fn compare_and_set_ex<'a>(
+        &'a self,
+        key: &'a str,
+        expected_val: &'a str,
+        new_val: &'a str,
+        ttl_secs: u64,
+    ) -> BoxFuture<'a, Result<bool, StateError>> {
+        Box::pin(async move {
+            let mut c = self.conn.clone();
+            let script = Script::new(CAS_LUA);
+            let res: i64 = script
+                .key(key)
+                .arg(expected_val)
+                .arg(new_val)
+                .arg(ttl_secs as i64)
+                .invoke_async(&mut c)
+                .await
+                .map_err(|e| StateError::StoreUnavailable(e.to_string()))?;
+            Ok(res == 1)
         })
     }
 
@@ -352,13 +394,7 @@ impl CircuitBreaker {
         let rl_key = format!("ag:{tenant_id}:rl:{session_id}");
         let (rl_ok, rl_count) = self
             .store
-            .check_rate_limit(
-                &rl_key,
-                now_ms,
-                60_000,
-                limits.rate_limit_per_min,
-                &member,
-            )
+            .check_rate_limit(&rl_key, now_ms, 60_000, limits.rate_limit_per_min, &member)
             .await?;
         if !rl_ok {
             return Err(StateError::RateLimitExceeded {

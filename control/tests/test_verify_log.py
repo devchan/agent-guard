@@ -60,3 +60,13 @@ def test_verify_log_valid_and_tamper_detection(tmp_path: Path) -> None:
     del_res = verify_audit_log(log_file, secret)
     assert not del_res.ok
     assert del_res.error_line == 2
+
+    # U+2028 / U+0085 inside JSON strings must not split lines
+    u2028_entries = [
+        {"event_id": "1", "decision": "ALLOW", "tool": "bad\u2028tool\u0085name", "latency_us": 10},
+    ]
+    u2028_lines = _build_chain(u2028_entries, secret)
+    log_file.write_text("\n".join(u2028_lines) + "\n", encoding="utf-8")
+    u2028_res = verify_audit_log(log_file, secret)
+    assert u2028_res.ok
+    assert u2028_res.entries_checked == 1

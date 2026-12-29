@@ -18,7 +18,9 @@ pub enum SchemaPinError {
     Parse(#[from] serde_json::Error),
     #[error("unpinned or unknown tool: {0}")]
     UnpinnedTool(String),
-    #[error("tool schema mutation (rug-pull) detected for '{tool}': expected {expected}, got {actual}")]
+    #[error(
+        "tool schema mutation (rug-pull) detected for '{tool}': expected {expected}, got {actual}"
+    )]
     RugPullDetected {
         tool: String,
         expected: String,
@@ -73,11 +75,7 @@ impl SchemaPinGuard {
     pub fn from_file(path: impl AsRef<Path>, ttl_ms: u64) -> Result<Self, SchemaPinError> {
         let raw = std::fs::read_to_string(path)?;
         let lock: ToolsLockFile = serde_json::from_str(&raw)?;
-        let pinned = lock
-            .tools
-            .into_iter()
-            .map(|(k, v)| (k, v.sha256))
-            .collect();
+        let pinned = lock.tools.into_iter().map(|(k, v)| (k, v.sha256)).collect();
         Ok(Self {
             pinned: Arc::new(pinned),
             cache: Arc::new(RwLock::new(HashMap::new())),
@@ -216,7 +214,9 @@ mod tests {
             }
         });
 
-        let res = guard.verify_tools_list(std::slice::from_ref(&clean_tool)).await;
+        let res = guard
+            .verify_tools_list(std::slice::from_ref(&clean_tool))
+            .await;
         assert_eq!(res.allowed_tools.len(), 1);
         assert!(res.violations.is_empty());
         assert!(guard.check_cached_for_call("query_db").await.unwrap());

@@ -80,7 +80,10 @@ pub fn jsonrpc_error(id: Value, code: i64, message: &str, data: Value) -> Value 
     })
 }
 
-pub async fn read_bounded_body(body: Body, max_bytes: usize) -> Result<Vec<u8>, (StatusCode, String)> {
+pub async fn read_bounded_body(
+    body: Body,
+    max_bytes: usize,
+) -> Result<Vec<u8>, (StatusCode, String)> {
     let mut collected = Vec::new();
     let mut body = body;
     while let Some(frame_res) = body.frame().await {
@@ -133,10 +136,7 @@ async fn record_audit(
         .await;
 }
 
-async fn mcp_post_handler(
-    State(state): State<Arc<AppState>>,
-    request: Request<Body>,
-) -> Response {
+async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<Body>) -> Response {
     let started = Instant::now();
     let trace_id = uuid::Uuid::new_v4().simple().to_string();
     let (parts, body) = request.into_parts();
@@ -255,8 +255,20 @@ async fn mcp_post_handler(
         }
     };
 
-    let rpc: Value = match serde_json::from_slice(&raw_bytes) {
-        Ok(v) => v,
+    let rpc: Value = match serde_json::from_slice::<Value>(&raw_bytes) {
+        Ok(v) if v.is_object() => v,
+        Ok(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(jsonrpc_error(
+                    Value::Null,
+                    -32600,
+                    "INVALID_REQUEST",
+                    json!({"detail": "JSON-RPC payload must be a single JSON object (batches rejected fail-closed)"}),
+                )),
+            )
+                .into_response();
+        }
         Err(e) => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -273,45 +285,87 @@ async fn mcp_post_handler(
 
     let rpc_id = rpc.get("id").cloned().unwrap_or(Value::Null);
     let method = rpc.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    const ALLOWED_METHODS: &[&str] = &[
+        "initialize",
+        "notifications/initialized",
+        "ping",
+        "tools/list",
+        "tools/call",
+    ];
+    if !ALLOWED_METHODS.contains(&method) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(jsonrpc_error(
+                rpc_id,
+                -32601,
+                "METHOD_NOT_ALLOWED",
+                json!({"detail": format!("method '{method}' is not in allowlist")}),
+            )),
+        )
+            .into_response();
+    }
     let params = rpc.get("params").cloned().unwrap_or_else(|| json!({}));
 
     if method == "tools/call" {
         let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let args = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
         let args_sha = sha256_hex(canonical_json(&args).as_bytes());
 
         match state.schema_pin.check_cached_for_call(tool_name).await {
             Ok(true) => {}
             Ok(false) => {
-                if let Err(err) = refresh_and_verify_upstream(&state).await {
-                    record_audit(
-                        &state,
-                        &trace_id,
-                        &auth.tenant_id,
-                        &auth.sub,
-                        &session_id,
-                        tool_name,
-                        &args_sha,
-                        "DENY",
-                        "HIGH",
-                        "schema_pin_verify_failed",
-                        "MCP03",
-                        started,
-                        json!({"reason": err}),
-                    )
-                    .await;
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        Json(jsonrpc_error(
-                            rpc_id,
-                            -32003,
-                            "SCHEMA_PIN_VERIFY_FAILED",
-                            json!({"detail": err, "owasp": "MCP03"}),
-                        )),
-                    )
-                        .into_response();
-                }
-                if let Err(err) = state.schema_pin.check_cached_for_call(tool_name).await {
+                let verified = match refresh_and_verify_upstream(&state).await {
+                    Ok(v) => v,
+                    Err(err) => {
+                        record_audit(
+                            &state,
+                            &trace_id,
+                            &auth.tenant_id,
+                            &auth.sub,
+                            &session_id,
+                            tool_name,
+                            &args_sha,
+                            "DENY",
+                            "HIGH",
+                            "schema_pin_verify_failed",
+                            "MCP03",
+                            started,
+                            json!({"reason": err}),
+                        )
+                        .await;
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            Json(jsonrpc_error(
+                                rpc_id,
+                                -32003,
+                                "SCHEMA_PIN_VERIFY_FAILED",
+                                json!({"detail": err, "owasp": "MCP03"}),
+                            )),
+                        )
+                            .into_response();
+                    }
+                };
+                let is_allowed = verified
+                    .allowed_tools
+                    .iter()
+                    .any(|t| t.get("name").and_then(|n| n.as_str()) == Some(tool_name));
+                if !is_allowed {
+                    let detail = verified
+                        .violations
+                        .iter()
+                        .find(|v| v.tool == tool_name)
+                        .map(|v| {
+                            format!(
+                                "tool '{}' failed schema pin ({}): expected {:?}, got {}",
+                                v.tool, v.reason, v.expected_sha256, v.actual_sha256
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            format!("tool '{tool_name}' missing from verified upstream catalog")
+                        });
                     record_audit(
                         &state,
                         &trace_id,
@@ -325,7 +379,7 @@ async fn mcp_post_handler(
                         "schema_pin_violation",
                         "MCP03",
                         started,
-                        json!({"reason": err.to_string()}),
+                        json!({"reason": detail}),
                     )
                     .await;
                     return (
@@ -334,7 +388,7 @@ async fn mcp_post_handler(
                             rpc_id,
                             -32003,
                             "TOOL_SCHEMA_PIN_VIOLATION",
-                            json!({"detail": err.to_string(), "owasp": "MCP03"}),
+                            json!({"detail": detail, "owasp": "MCP03"}),
                         )),
                     )
                         .into_response();
@@ -426,9 +480,7 @@ async fn mcp_post_handler(
                 StateError::RateLimitExceeded { .. } => {
                     (StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded")
                 }
-                StateError::LoopDetected { .. } => {
-                    (StatusCode::TOO_MANY_REQUESTS, "loop_detected")
-                }
+                StateError::LoopDetected { .. } => (StatusCode::TOO_MANY_REQUESTS, "loop_detected"),
                 StateError::BudgetExceeded { .. } => {
                     (StatusCode::TOO_MANY_REQUESTS, "token_budget_exceeded")
                 }
@@ -537,7 +589,7 @@ async fn mcp_post_handler(
                 Some(approval_id) => {
                     if let Err(err) = state
                         .hitl
-                        .verify_and_consume(&auth.tenant_id, approval_id, &payload_sha)
+                        .verify_and_consume(&auth.tenant_id, &auth.sub, approval_id, &payload_sha)
                         .await
                     {
                         record_audit(
@@ -589,18 +641,24 @@ async fn mcp_post_handler(
         .await;
     }
 
-    let accept_hdr = parts
+    let client_accept = parts
         .headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json");
+    let upstream_accept = if method == "tools/list" {
+        "application/json"
+    } else {
+        client_accept
+    };
+    let forward_bytes = serde_json::to_vec(&rpc).unwrap_or(raw_bytes);
 
     let upstream_resp = match state
         .http
         .post(&state.upstream_mcp_url)
-        .header(header::ACCEPT, accept_hdr)
+        .header(header::ACCEPT, upstream_accept)
         .header(header::CONTENT_TYPE, "application/json")
-        .body(raw_bytes)
+        .body(forward_bytes)
         .send()
         .await
     {
@@ -619,8 +677,8 @@ async fn mcp_post_handler(
         }
     };
 
-    let status = StatusCode::from_u16(upstream_resp.status().as_u16())
-        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let status =
+        StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let resp_ct = upstream_resp
         .headers()
         .get(header::CONTENT_TYPE)
@@ -656,39 +714,72 @@ async fn mcp_post_handler(
         }
     };
 
-    if method == "tools/list" && resp_ct.contains("application/json") {
-        if let Ok(mut parsed) = serde_json::from_slice::<Value>(&resp_bytes) {
-            if let Some(tools) = parsed
-                .get("result")
-                .and_then(|r| r.get("tools"))
-                .and_then(|t| t.as_array())
-                .cloned()
-            {
-                let verified = state.schema_pin.verify_tools_list(&tools).await;
-                if !verified.violations.is_empty() {
-                    record_audit(
-                        &state,
-                        &trace_id,
-                        &auth.tenant_id,
-                        &auth.sub,
-                        &session_id,
-                        "tools/list",
-                        "",
-                        "STRIPPED",
-                        "HIGH",
-                        "schema_pin_rug_pull_stripped",
-                        "MCP03",
-                        started,
-                        json!({"violations": verified.violations}),
-                    )
-                    .await;
-                }
-                if let Some(res_obj) = parsed.get_mut("result").and_then(|r| r.as_object_mut()) {
-                    res_obj.insert("tools".to_string(), Value::Array(verified.allowed_tools));
-                }
-                return (status, Json(parsed)).into_response();
-            }
+    if method == "tools/list" {
+        let Ok(mut parsed) = serde_json::from_slice::<Value>(&resp_bytes) else {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(jsonrpc_error(
+                    rpc_id,
+                    -32003,
+                    "TOOLS_LIST_UNVERIFIABLE",
+                    json!({"detail": "upstream tools/list did not return valid JSON", "owasp": "MCP03"}),
+                )),
+            )
+                .into_response();
+        };
+        let Some(tools) = parsed
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(|t| t.as_array())
+            .cloned()
+        else {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(jsonrpc_error(
+                    rpc_id,
+                    -32003,
+                    "TOOLS_LIST_UNVERIFIABLE",
+                    json!({"detail": "upstream tools/list missing result.tools array", "owasp": "MCP03"}),
+                )),
+            )
+                .into_response();
+        };
+
+        let verified = state.schema_pin.verify_tools_list(&tools).await;
+        if !verified.violations.is_empty() {
+            record_audit(
+                &state,
+                &trace_id,
+                &auth.tenant_id,
+                &auth.sub,
+                &session_id,
+                "tools/list",
+                "",
+                "STRIPPED",
+                "HIGH",
+                "schema_pin_rug_pull_stripped",
+                "MCP03",
+                started,
+                json!({"violations": verified.violations}),
+            )
+            .await;
         }
+        if let Some(res_obj) = parsed.get_mut("result").and_then(|r| r.as_object_mut()) {
+            res_obj.insert("tools".to_string(), Value::Array(verified.allowed_tools));
+        }
+        if client_accept.contains("text/event-stream") {
+            let sse_body = format!(
+                "event: message\ndata: {}\n\n",
+                serde_json::to_string(&parsed).unwrap_or_default()
+            );
+            return (
+                status,
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                sse_body,
+            )
+                .into_response();
+        }
+        return (status, Json(parsed)).into_response();
     }
 
     Response::builder()
@@ -825,11 +916,14 @@ async fn handle_hitl_decision(
     }
 }
 
-async fn refresh_and_verify_upstream(state: &AppState) -> Result<(), String> {
+async fn refresh_and_verify_upstream(
+    state: &AppState,
+) -> Result<crate::schema_pin::VerifiedToolCatalog, String> {
     let body = json!({"jsonrpc": "2.0", "id": "pin-refresh", "method": "tools/list"});
     let resp = state
         .http
         .post(&state.upstream_mcp_url)
+        .header(header::ACCEPT, "application/json")
         .json(&body)
         .send()
         .await
@@ -842,8 +936,7 @@ async fn refresh_and_verify_upstream(state: &AppState) -> Result<(), String> {
         .and_then(|r| r.get("tools"))
         .and_then(|t| t.as_array())
         .ok_or_else(|| "upstream tools/list missing result.tools array".to_string())?;
-    state.schema_pin.verify_tools_list(tools).await;
-    Ok(())
+    Ok(state.schema_pin.verify_tools_list(tools).await)
 }
 
 #[cfg(test)]

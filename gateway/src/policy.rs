@@ -7,7 +7,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlparser::ast::{
-    Expr, FunctionArguments, Query, SelectItem, SetExpr, Statement, TableFactor, With,
+    Expr, ObjectName, Query, SetExpr, Statement, TableFactor, Visit, Visitor, With,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -338,6 +338,46 @@ fn statement_kind(stmt: &Statement) -> &'static str {
     }
 }
 
+struct ReadOnlyAstVisitor {
+    err: Option<String>,
+}
+
+impl Visitor for ReadOnlyAstVisitor {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> std::ops::ControlFlow<Self::Break> {
+        if let Err(e) = check_forbidden_expr(expr) {
+            self.err = Some(e);
+            return std::ops::ControlFlow::Break(());
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(
+        &mut self,
+        factor: &TableFactor,
+    ) -> std::ops::ControlFlow<Self::Break> {
+        let res = match factor {
+            TableFactor::Function { name, .. } => check_forbidden_name(name),
+            TableFactor::Table { name, args, .. } if args.is_some() => check_forbidden_name(name),
+            _ => Ok(()),
+        };
+        if let Err(e) = res {
+            self.err = Some(e);
+            return std::ops::ControlFlow::Break(());
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+
+    fn pre_visit_relation(&mut self, relation: &ObjectName) -> std::ops::ControlFlow<Self::Break> {
+        if let Err(e) = check_forbidden_name(relation) {
+            self.err = Some(e);
+            return std::ops::ControlFlow::Break(());
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+}
+
 fn inspect_query_readonly(query: &Query) -> Result<(), String> {
     if !query.locks.is_empty() {
         return Err("locking SELECT clauses (FOR UPDATE/SHARE) are forbidden".to_string());
@@ -345,7 +385,14 @@ fn inspect_query_readonly(query: &Query) -> Result<(), String> {
     if let Some(with) = &query.with {
         inspect_with_readonly(with)?;
     }
-    inspect_set_expr_readonly(&query.body)
+    inspect_set_expr_readonly(&query.body)?;
+
+    let mut visitor = ReadOnlyAstVisitor { err: None };
+    let _ = query.visit(&mut visitor);
+    if let Some(err) = visitor.err {
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn inspect_with_readonly(with: &With) -> Result<(), String> {
@@ -360,20 +407,6 @@ fn inspect_set_expr_readonly(set_expr: &SetExpr) -> Result<(), String> {
         SetExpr::Select(select) => {
             if select.into.is_some() {
                 return Err("SELECT INTO is forbidden".to_string());
-            }
-            for item in &select.projection {
-                match item {
-                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                        inspect_expr_safe(e)?;
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(sel) = &select.selection {
-                inspect_expr_safe(sel)?;
-            }
-            if let Some(hav) = &select.having {
-                inspect_expr_safe(hav)?;
             }
             for table in &select.from {
                 inspect_table_factor(&table.relation)?;
@@ -396,6 +429,13 @@ fn inspect_set_expr_readonly(set_expr: &SetExpr) -> Result<(), String> {
 fn inspect_table_factor(factor: &TableFactor) -> Result<(), String> {
     match factor {
         TableFactor::Derived { subquery, .. } => inspect_query_readonly(subquery),
+        TableFactor::Function { name, .. } => check_forbidden_name(name),
+        TableFactor::Table { name, args, .. } => {
+            if args.is_some() {
+                check_forbidden_name(name)?;
+            }
+            Ok(())
+        }
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => {
@@ -409,49 +449,50 @@ fn inspect_table_factor(factor: &TableFactor) -> Result<(), String> {
     }
 }
 
-fn inspect_expr_safe(expr: &Expr) -> Result<(), String> {
-    const FORBIDDEN_FUNCS: &[&str] = &[
-        "pg_sleep",
-        "pg_read_file",
-        "pg_read_binary_file",
-        "pg_ls_dir",
-        "lo_import",
-        "lo_export",
-        "dblink",
-        "dblink_exec",
-        "query_to_xml",
-    ];
-    match expr {
-        Expr::Function(func) => {
-            let name = func.name.to_string().to_lowercase();
-            let base = name.rsplit('.').next().unwrap_or(&name);
-            if FORBIDDEN_FUNCS.contains(&base) {
-                return Err(format!("forbidden SQL function '{name}'"));
-            }
-            if let FunctionArguments::List(arg_list) = &func.args {
-                for arg in &arg_list.args {
-                    if let sqlparser::ast::FunctionArg::Unnamed(
-                        sqlparser::ast::FunctionArgExpr::Expr(e),
-                    ) = arg
-                    {
-                        inspect_expr_safe(e)?;
-                    }
-                }
-            }
-            Ok(())
-        }
-        Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => inspect_query_readonly(q),
-        Expr::InSubquery { expr, subquery, .. } => {
-            inspect_expr_safe(expr)?;
-            inspect_query_readonly(subquery)
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            inspect_expr_safe(left)?;
-            inspect_expr_safe(right)
-        }
-        Expr::UnaryOp { expr, .. } | Expr::Nested(expr) => inspect_expr_safe(expr),
-        _ => Ok(()),
+const FORBIDDEN_FUNCS: &[&str] = &[
+    "pg_sleep",
+    "pg_read_file",
+    "pg_read_binary_file",
+    "pg_ls_dir",
+    "pg_stat_file",
+    "lo_import",
+    "lo_export",
+    "dblink",
+    "dblink_exec",
+    "query_to_xml",
+    "set_config",
+    "setval",
+    "nextval",
+    "pg_terminate_backend",
+    "pg_cancel_backend",
+    "pg_reload_conf",
+];
+
+fn normalize_ident_base(name: &ObjectName) -> String {
+    name.0
+        .last()
+        .map(|ident| {
+            ident
+                .value
+                .trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']')
+                .to_lowercase()
+        })
+        .unwrap_or_default()
+}
+
+fn check_forbidden_name(name: &ObjectName) -> Result<(), String> {
+    let base = normalize_ident_base(name);
+    if FORBIDDEN_FUNCS.contains(&base.as_str()) {
+        return Err(format!("forbidden SQL function '{base}'"));
     }
+    Ok(())
+}
+
+fn check_forbidden_expr(expr: &Expr) -> Result<(), String> {
+    if let Expr::Function(func) = expr {
+        check_forbidden_name(&func.name)?;
+    }
+    Ok(())
 }
 
 pub fn inspect_path_jailed(raw_path: &str, allowed_prefixes: &[String]) -> Result<(), String> {
@@ -467,7 +508,9 @@ pub fn inspect_path_jailed(raw_path: &str, allowed_prefixes: &[String]) -> Resul
 
     let mut decoded = raw_path.to_string();
     for _ in 0..3 {
-        let next = percent_decode_str(&decoded).decode_utf8_lossy().into_owned();
+        let next = percent_decode_str(&decoded)
+            .decode_utf8_lossy()
+            .into_owned();
         if next.contains('\0') {
             return Err("encoded null byte in path".to_string());
         }
@@ -511,11 +554,19 @@ pub fn inspect_path_jailed(raw_path: &str, allowed_prefixes: &[String]) -> Resul
 
 pub fn inspect_email_domain(recipient: &str, allowed_domains: &[String]) -> Result<(), String> {
     let trimmed = recipient.trim();
-    let Some((_, domain)) = trimmed.rsplit_once('@') else {
+    if trimmed.is_empty()
+        || trimmed.matches('@').count() != 1
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ',' | ';'))
+    {
+        return Err(format!("invalid email address '{trimmed}'"));
+    }
+    let Some((local, domain)) = trimmed.split_once('@') else {
         return Err(format!("invalid email address '{trimmed}'"));
     };
-    if domain.is_empty() || domain.contains(char::is_whitespace) {
-        return Err(format!("invalid email domain in '{trimmed}'"));
+    if local.is_empty() || domain.is_empty() {
+        return Err(format!("invalid email address '{trimmed}'"));
     }
     let domain_lower = domain.to_lowercase();
     if allowed_domains
@@ -560,7 +611,19 @@ mod tests {
         assert!(inspect_sql_readonly("COPY users TO '/tmp/x'").is_err());
         assert!(inspect_sql_readonly("SELECT * INTO evil_table FROM users").is_err());
         assert!(inspect_sql_readonly("SELECT pg_sleep(10)").is_err());
+        assert!(inspect_sql_readonly(r#"SELECT "pg_sleep"(10)"#).is_err());
+        assert!(inspect_sql_readonly("SELECT pg_read_file('/etc/passwd')::text").is_err());
+        assert!(inspect_sql_readonly("SELECT * FROM pg_read_file('/etc/passwd')").is_err());
         assert!(inspect_sql_readonly("SELECT FROM WHERE ???").is_err());
+    }
+
+    #[test]
+    fn test_email_domain_strict() {
+        let allowed = vec!["acme-a.com".to_string()];
+        assert!(inspect_email_domain("bob@acme-a.com", &allowed).is_ok());
+        assert!(inspect_email_domain("leak@evil.com@acme-a.com", &allowed).is_err());
+        assert!(inspect_email_domain("Bob <leak@evil.com>", &allowed).is_err());
+        assert!(inspect_email_domain("bob@acme-a.com,eve@evil.com", &allowed).is_err());
     }
 
     #[test]

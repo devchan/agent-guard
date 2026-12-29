@@ -43,7 +43,10 @@ impl StateStore for TestMemoryStore {
         _ttl_secs: u64,
     ) -> BoxFuture<'a, Result<(), StateError>> {
         Box::pin(async move {
-            self.kv.lock().await.insert(key.to_string(), val.to_string());
+            self.kv
+                .lock()
+                .await
+                .insert(key.to_string(), val.to_string());
             Ok(())
         })
     }
@@ -60,6 +63,24 @@ impl StateStore for TestMemoryStore {
             } else {
                 g.insert(key.to_string(), val.to_string());
                 Ok(true)
+            }
+        })
+    }
+    fn compare_and_set_ex<'a>(
+        &'a self,
+        key: &'a str,
+        expected_val: &'a str,
+        new_val: &'a str,
+        _ttl_secs: u64,
+    ) -> BoxFuture<'a, Result<bool, StateError>> {
+        Box::pin(async move {
+            let mut g = self.kv.lock().await;
+            match g.get(key) {
+                Some(cur) if cur == expected_val => {
+                    g.insert(key.to_string(), new_val.to_string());
+                    Ok(true)
+                }
+                _ => Ok(false),
             }
         })
     }
@@ -282,12 +303,7 @@ async fn test_gateway_end_to_end_security_controls() {
     let alice_a = mint(&priv_pem, "alice@acme-a.com", "tenant-a", vec!["analyst"]);
     let approver_a = mint(&priv_pem, "boss@acme-a.com", "tenant-a", vec!["approver"]);
     let bob_b = mint(&priv_pem, "bob@globex-b.com", "tenant-b", vec!["analyst"]);
-    let approver_b = mint(
-        &priv_pem,
-        "boss@globex-b.com",
-        "tenant-b",
-        vec!["approver"],
-    );
+    let approver_b = mint(&priv_pem, "boss@globex-b.com", "tenant-b", vec!["approver"]);
 
     let r = app
         .clone()
@@ -537,7 +553,12 @@ async fn test_gateway_end_to_end_security_controls() {
     for line in lines {
         let mut obj: serde_json::Map<String, Value> = serde_json::from_str(line).unwrap();
         assert_eq!(obj["prev_hash"].as_str().unwrap(), expected_prev);
-        let entry_hmac = obj.remove("entry_hmac").unwrap().as_str().unwrap().to_string();
+        let entry_hmac = obj
+            .remove("entry_hmac")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
         let unsigned_canon = canonical_json(&Value::Object(obj.clone()));
         let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
         mac.update(unsigned_canon.as_bytes());
@@ -546,5 +567,50 @@ async fn test_gateway_end_to_end_security_controls() {
         obj.insert("entry_hmac".to_string(), Value::String(entry_hmac));
         expected_prev = sha256_hex(canonical_json(&Value::Object(obj)).as_bytes());
     }
+    // 9. JSON-RPC batch array rejected fail-closed (400)
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_a}"))
+                .body(Body::from(
+                    json!([{
+                        "jsonrpc": "2.0",
+                        "id": 200,
+                        "method": "tools/call",
+                        "params": {"name": "query_db", "arguments": {"sql": "DROP TABLE users"}}
+                    }])
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    // 10. SSE tools/list still strips poisoned query_db
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_a}"))
+                .header(header::ACCEPT, "text/event-stream")
+                .body(Body::from(
+                    json!({"jsonrpc": "2.0", "id": 201, "method": "tools/list"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let sse_text =
+        String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(!sse_text.contains("query_db"));
+    assert!(sse_text.contains("delete_record"));
+
     let _ = std::fs::remove_file(&audit_path);
 }

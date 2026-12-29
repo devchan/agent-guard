@@ -88,7 +88,15 @@ impl HitlGate {
             return Err(HitlError::InvalidSignature);
         };
         let expected = self.sign_id(tenant_id, raw_uuid, payload_sha256);
-        if expected != approval_id {
+        if expected.len() != approval_id.len() {
+            return Err(HitlError::InvalidSignature);
+        }
+        let diff = expected
+            .as_bytes()
+            .iter()
+            .zip(approval_id.as_bytes().iter())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        if diff != 0 {
             return Err(HitlError::InvalidSignature);
         }
         Ok(())
@@ -135,6 +143,7 @@ impl HitlGate {
     pub async fn verify_and_consume(
         &self,
         tenant_id: &str,
+        requester_sub: &str,
         approval_id: &str,
         payload_sha256: &str,
     ) -> Result<ApprovalRecord, HitlError> {
@@ -144,7 +153,7 @@ impl HitlGate {
         let mut record: ApprovalRecord =
             serde_json::from_str(&raw).map_err(|e| StateError::StoreUnavailable(e.to_string()))?;
 
-        if record.tenant_id != tenant_id {
+        if record.tenant_id != tenant_id || record.sub != requester_sub {
             return Err(HitlError::NotFound);
         }
         if record.payload_sha256 != payload_sha256 {
@@ -157,7 +166,15 @@ impl HitlGate {
         record.status = ApprovalStatus::Consumed;
         let updated = serde_json::to_string(&record)
             .map_err(|e| StateError::StoreUnavailable(e.to_string()))?;
-        self.store.set_ex(&key, &updated, 60).await?;
+        let swapped = self
+            .store
+            .compare_and_set_ex(&key, &raw, &updated, 60)
+            .await?;
+        if !swapped {
+            return Err(HitlError::InvalidState(
+                "concurrent approval consumption".to_string(),
+            ));
+        }
         Ok(record)
     }
 

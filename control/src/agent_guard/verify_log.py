@@ -30,7 +30,7 @@ def verify_audit_log(log_path: Path, secret: str) -> VerifyResult:
 
     lines = [
         (idx, raw)
-        for idx, raw in enumerate(log_path.read_text(encoding="utf-8").splitlines(), start=1)
+        for idx, raw in enumerate(log_path.read_text(encoding="utf-8").split("\n"), start=1)
         if raw.strip()
     ]
     if not lines:
