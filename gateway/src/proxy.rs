@@ -116,7 +116,7 @@ async fn record_audit(
     owasp_category: &str,
     started: Instant,
     details: Value,
-) {
+) -> Result<(), String> {
     state
         .audit
         .log_event(AuditEventInput {
@@ -133,7 +133,7 @@ async fn record_audit(
             latency_us: started.elapsed().as_micros() as u64,
             details,
         })
-        .await;
+        .await
 }
 
 async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<Body>) -> Response {
@@ -153,7 +153,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
     let auth: AuthContext = match state.verifier.verify_headers(&parts.headers).await {
         Ok(ctx) => ctx,
         Err(err) => {
-            record_audit(
+            let _ = record_audit(
                 &state,
                 &trace_id,
                 "unknown",
@@ -194,7 +194,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
                 }
                 _ => (StatusCode::SERVICE_UNAVAILABLE, "state_store_unavailable"),
             };
-            record_audit(
+            let _ = record_audit(
                 &state,
                 &trace_id,
                 &auth.tenant_id,
@@ -226,7 +226,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
     let raw_bytes = match read_bounded_body(body, state.max_body_bytes).await {
         Ok(b) => b,
         Err((status, msg)) => {
-            record_audit(
+            let _ = record_audit(
                 &state,
                 &trace_id,
                 &auth.tenant_id,
@@ -320,7 +320,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
                 let verified = match refresh_and_verify_upstream(&state).await {
                     Ok(v) => v,
                     Err(err) => {
-                        record_audit(
+                        let _ = record_audit(
                             &state,
                             &trace_id,
                             &auth.tenant_id,
@@ -366,7 +366,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
                         .unwrap_or_else(|| {
                             format!("tool '{tool_name}' missing from verified upstream catalog")
                         });
-                    record_audit(
+                    let _ = record_audit(
                         &state,
                         &trace_id,
                         &auth.tenant_id,
@@ -395,7 +395,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
                 }
             }
             Err(err) => {
-                record_audit(
+                let _ = record_audit(
                     &state,
                     &trace_id,
                     &auth.tenant_id,
@@ -426,7 +426,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
 
         let decision = state.policy.evaluate_tool_call(&auth, tool_name, &args);
         if !decision.allowed {
-            record_audit(
+            let _ = record_audit(
                 &state,
                 &trace_id,
                 &auth.tenant_id,
@@ -460,17 +460,21 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
         }
 
         let (rl_limit, loop_thresh, budget) = state.policy.tenant_limits(&auth.tenant_id);
+        let (sub_rl_limit, sub_budget) = state.policy.tenant_subject_limits(&auth.tenant_id);
         if let Err(err) = state
             .circuit_breaker
             .check_all(
                 &auth.tenant_id,
+                &auth.sub,
                 &session_id,
                 tool_name,
                 &args,
                 CircuitLimits {
                     rate_limit_per_min: rl_limit,
+                    subject_rate_limit_per_min: sub_rl_limit,
                     loop_threshold: loop_thresh,
                     token_budget: budget,
+                    subject_token_budget: sub_budget,
                     estimated_tokens: decision.estimated_tokens,
                 },
             )
@@ -486,7 +490,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
                 }
                 _ => (StatusCode::SERVICE_UNAVAILABLE, "state_store_unavailable"),
             };
-            record_audit(
+            let _ = record_audit(
                 &state,
                 &trace_id,
                 &auth.tenant_id,
@@ -539,7 +543,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
                         .await
                     {
                         Ok(rec) => {
-                            record_audit(
+                            let _ = record_audit(
                                 &state,
                                 &trace_id,
                                 &auth.tenant_id,
@@ -592,7 +596,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
                         .verify_and_consume(&auth.tenant_id, &auth.sub, approval_id, &payload_sha)
                         .await
                     {
-                        record_audit(
+                        let _ = record_audit(
                             &state,
                             &trace_id,
                             &auth.tenant_id,
@@ -623,7 +627,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
             }
         }
 
-        record_audit(
+        if let Err(err) = record_audit(
             &state,
             &trace_id,
             &auth.tenant_id,
@@ -638,7 +642,21 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
             started,
             json!({"method": "tools/call"}),
         )
-        .await;
+        .await
+        {
+            if state.audit.is_fail_closed() {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(jsonrpc_error(
+                        rpc_id,
+                        -32099,
+                        "AUDIT_WRITE_FAILED",
+                        json!({"detail": err}),
+                    )),
+                )
+                    .into_response();
+            }
+        }
     }
 
     let client_accept = parts
@@ -652,12 +670,17 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
         client_accept
     };
     let forward_bytes = serde_json::to_vec(&rpc).unwrap_or(raw_bytes);
+    let roles_joined = auth.roles.join(",");
 
     let upstream_resp = match state
         .http
         .post(&state.upstream_mcp_url)
         .header(header::ACCEPT, upstream_accept)
         .header(header::CONTENT_TYPE, "application/json")
+        .header("X-Agent-Guard-Tenant-Id", &auth.tenant_id)
+        .header("X-Agent-Guard-Subject", &auth.sub)
+        .header("X-Agent-Guard-Roles", &roles_joined)
+        .header("X-Agent-Guard-Trace-Id", &trace_id)
         .body(forward_bytes)
         .send()
         .await
@@ -747,7 +770,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
 
         let verified = state.schema_pin.verify_tools_list(&tools).await;
         if !verified.violations.is_empty() {
-            record_audit(
+            let _ = record_audit(
                 &state,
                 &trace_id,
                 &auth.tenant_id,
@@ -873,7 +896,7 @@ async fn handle_hitl_decision(
         .await
     {
         Ok(rec) => {
-            record_audit(
+            let _ = record_audit(
                 &state,
                 &trace_id,
                 &auth.tenant_id,

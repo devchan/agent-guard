@@ -70,3 +70,14 @@ def test_verify_log_valid_and_tamper_detection(tmp_path: Path) -> None:
     u2028_res = verify_audit_log(log_file, secret)
     assert u2028_res.ok
     assert u2028_res.entries_checked == 1
+
+    # Sequence gap must fail
+    seq_entries = [
+        {"seq": 1, "event_id": "1", "decision": "ALLOW", "tool": "query_db", "latency_us": 10},
+        {"seq": 3, "event_id": "2", "decision": "ALLOW", "tool": "query_db", "latency_us": 10},
+    ]
+    seq_lines = _build_chain(seq_entries, secret)
+    log_file.write_text("\n".join(seq_lines) + "\n", encoding="utf-8")
+    seq_res = verify_audit_log(log_file, secret)
+    assert not seq_res.ok
+    assert seq_res.error_line == 2

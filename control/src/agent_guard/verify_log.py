@@ -37,6 +37,7 @@ def verify_audit_log(log_path: Path, secret: str) -> VerifyResult:
         return VerifyResult(ok=False, entries_checked=0, reason="audit log is empty")
 
     expected_prev = "0" * 64
+    expected_seq = 1
     secret_bytes = secret.encode("utf-8")
 
     for line_no, raw in lines:
@@ -57,6 +58,16 @@ def verify_audit_log(log_path: Path, secret: str) -> VerifyResult:
                 error_line=line_no,
                 reason="audit line is not a JSON object",
             )
+
+        if "seq" in entry:
+            if entry.get("seq") != expected_seq:
+                return VerifyResult(
+                    ok=False,
+                    entries_checked=line_no - 1,
+                    error_line=line_no,
+                    reason=f"seq mismatch (expected {expected_seq}, got {entry.get('seq')})",
+                )
+            expected_seq += 1
 
         actual_prev = entry.get("prev_hash")
         if actual_prev != expected_prev:

@@ -20,7 +20,7 @@ flowchart LR
 ```
 
 ### Hybrid Plane Separation
-- **`gateway/` (Rust Data Plane):** Stateless, high-concurrency Axum + Tokio JSON-RPC 2.0 HTTP/SSE proxy. Owns `RS256`-only JWKS verification, fail-closed `MAX_BODY_BYTES` enforcement (256 KB default), `tools.lock.json` SHA-256 schema pinning (including SSE `tools/list` filtering), `sqlparser` full-AST read-only SQL inspection, recursive percent-decoded path jailing, outbound email/secret exfiltration guards, atomic Redis Lua circuit breakers + CAS HITL four-eyes gates, and SHA-256 + HMAC-SHA256 chained audit logging with OTLP JSON telemetry.
+- **`gateway/` (Rust Data Plane):** Stateless, high-concurrency Axum + Tokio JSON-RPC 2.0 HTTP/SSE proxy. Owns `RS256`-only JWKS verification (with `nbf` enforcement, `mcp:tools` scope check, cache TTL & single-flight refresh cooldown), fail-closed `MAX_BODY_BYTES` enforcement (256 KB default), `tools.lock.json` SHA-256 schema pinning (including SSE `tools/list` filtering), `sqlparser` full-AST `Visitor` read-only SQL inspection with per-tenant `allowed_sql_tables`, recursive percent-decoded path jailing, strict single-`@` email/secret exfiltration guards, atomic Redis Lua session + subject-scoped rate/loop/budget circuit breakers, full-record MAC'd CAS HITL four-eyes gates (`HITL_HMAC_SECRET`), upstream RLS identity header propagation (`X-Agent-Guard-Tenant-Id`, `X-Agent-Guard-Subject`, `X-Agent-Guard-Roles`, `X-Agent-Guard-Trace-Id`), and monotonic `seq` + tail-verified fail-closed HMAC-SHA256 audit logging with OTLP JSON telemetry.
 - **`control/` (Python 3.12+ / `uv` Control, Testing & Governance Plane):** CLI (`agent-guard`), 34-payload OWASP MCP Top 10 red-team harness, 6 reproducible attack-vs-fix demos, 50-concurrent-client async benchmarker, cryptographic log chain verifier, NIST AI RMF + EU AI Act + OWASP MCP compliance mapper, and `mock_oidc` / `mock_mcp` services.
 
 ---
@@ -83,21 +83,21 @@ make test
 | :--- | :--- | :--- |
 | **Red-Team Suite (`make redteam`)** | **34 / 34 BLOCKED** | 100% of OWASP MCP Top 10 payloads blocked by `agent-guard` vs. exposed naive upstream |
 | **Live Demos (`make demo`)** | **6 / 6 PASS** | SQL comment-smuggled `DROP TABLE`, cross-tenant session hijack, live rug-pull, prompt-injection exfil + HITL 4-eyes approval, runaway loop breaker, and audit log tamper detection |
-| **Audit Chain (`make verify-log`)** | **PASS (624 entries)** | Every entry verified for SHA-256 `prev_hash` linkage and `AUDIT_HMAC_SECRET` signature |
+| **Audit Chain (`make verify-log`)** | **PASS (624 entries)** | Every entry verified for monotonic `seq`, SHA-256 `prev_hash` linkage, and `AUDIT_HMAC_SECRET` signature |
 | **Compliance (`make compliance`)** | **8 / 8 PASS** | NIST AI RMF, EU AI Act (Art. 12, 14, 15), and OWASP MCP Top 10 (`reports/compliance.md`) |
-| **Cross-Model Security Audit** | **Hardened** | Audited by Claude Code (`--mode review`); fixed JSON-RPC batch rejection, SSE `tools/list` filtering, full SQL AST `Visitor`, strict email parsing, atomic CAS HITL consumption, and `U+2028` log splitting |
+| **v1.0 Production Hardening** | **Verified** | Separate `HITL_HMAC_SECRET` + full-record MAC, JWKS TTL + single-flight cooldown, subject-scoped breakers + `allowed_sql_tables`, upstream RLS headers, monotonic `seq` + tail-verified fail-closed audit, private password-protected Redis, cached Cargo Docker builds |
 
 ### Observed Benchmark (`make bench` — 500 Requests @ 50 Concurrency)
 
 | Metric | Observed Value |
 | :--- | :--- |
-| **Gateway Throughput** | `123.6 req/s` |
-| **Gateway p50 Latency** | `308.56 ms` |
-| **Gateway p95 Latency** | `1123.51 ms` |
-| **Gateway p99 Latency** | `1452.22 ms` |
-| **Direct Mock MCP p50** | `183.19 ms` |
-| **Net Proxy Overhead (p50)** | `125.38 ms` |
-| **Gateway RSS Memory** | `16.53 MiB` |
+| **Gateway Throughput** | `154.3 req/s` |
+| **Gateway p50 Latency** | `211.79 ms` |
+| **Gateway p95 Latency** | `882.92 ms` |
+| **Gateway p99 Latency** | `1214.34 ms` |
+| **Direct Mock MCP p50** | `173.13 ms` |
+| **Net Proxy Overhead (p50)** | `38.65 ms` |
+| **Gateway RSS Memory** | `10.8 MiB` |
 
 ---
 

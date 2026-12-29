@@ -36,9 +36,21 @@ pub struct PolicyDefaults {
     pub max_body_bytes: usize,
     pub default_action: String,
     pub rate_limit_per_minute: u64,
+    #[serde(default = "default_subject_rate_limit")]
+    pub subject_rate_limit_per_minute: u64,
     pub loop_detection_threshold: u64,
     pub session_token_budget: u64,
+    #[serde(default = "default_subject_budget")]
+    pub subject_token_budget: u64,
     pub hitl_ttl_seconds: u64,
+}
+
+fn default_subject_rate_limit() -> u64 {
+    180
+}
+
+fn default_subject_budget() -> u64 {
+    30_000
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -59,12 +71,16 @@ pub struct ToolPolicyMeta {
 #[derive(Debug, Clone, Deserialize)]
 pub struct TenantPolicy {
     pub rate_limit_per_minute: Option<u64>,
+    pub subject_rate_limit_per_minute: Option<u64>,
     pub loop_detection_threshold: Option<u64>,
     pub session_token_budget: Option<u64>,
+    pub subject_token_budget: Option<u64>,
     #[serde(default)]
     pub allowed_path_prefixes: Vec<String>,
     #[serde(default)]
     pub allowed_email_domains: Vec<String>,
+    #[serde(default)]
+    pub allowed_sql_tables: Vec<String>,
     #[serde(default)]
     pub roles: HashMap<String, RolePolicy>,
 }
@@ -182,16 +198,25 @@ impl PolicyEngine {
         }
     }
 
+    pub fn tenant_subject_limits(&self, tenant_id: &str) -> (u64, u64) {
+        let d = &self.config.defaults;
+        match self.config.tenants.get(tenant_id) {
+            Some(t) => (
+                t.subject_rate_limit_per_minute
+                    .unwrap_or(d.subject_rate_limit_per_minute),
+                t.subject_token_budget.unwrap_or(d.subject_token_budget),
+            ),
+            None => (d.subject_rate_limit_per_minute, d.subject_token_budget),
+        }
+    }
+
     pub fn can_approve_hitl(&self, auth: &AuthContext) -> bool {
         let Some(tenant) = self.config.tenants.get(&auth.tenant_id) else {
             return false;
         };
-        auth.roles.iter().any(|role| {
-            tenant
-                .roles
-                .get(role)
-                .is_some_and(|rp| rp.can_approve_hitl || role == "approver")
-        })
+        auth.roles
+            .iter()
+            .any(|role| tenant.roles.get(role).is_some_and(|rp| rp.can_approve_hitl))
     }
 
     pub fn is_high_risk(&self, tool_name: &str) -> bool {
@@ -243,7 +268,7 @@ impl PolicyEngine {
         match tool_meta.inspector.as_str() {
             "sql_readonly" => {
                 let sql = args.get("sql").and_then(|v| v.as_str()).unwrap_or("");
-                if let Err(reason) = inspect_sql_readonly(sql) {
+                if let Err(reason) = inspect_sql_readonly(sql, &tenant.allowed_sql_tables) {
                     return PolicyDecision::deny("sql_ast_readonly", "MCP05", reason);
                 }
             }
@@ -298,7 +323,7 @@ impl PolicyEngine {
     }
 }
 
-pub fn inspect_sql_readonly(sql: &str) -> Result<(), String> {
+pub fn inspect_sql_readonly(sql: &str, allowed_tables: &[String]) -> Result<(), String> {
     let trimmed = sql.trim();
     if trimmed.is_empty() {
         return Err("empty SQL argument".to_string());
@@ -316,7 +341,7 @@ pub fn inspect_sql_readonly(sql: &str) -> Result<(), String> {
     }
 
     match &statements[0] {
-        Statement::Query(query) => inspect_query_readonly(query),
+        Statement::Query(query) => inspect_query_readonly(query, allowed_tables),
         other => Err(format!(
             "non-SELECT SQL statement rejected by AST inspector: {}",
             statement_kind(other)
@@ -338,11 +363,13 @@ fn statement_kind(stmt: &Statement) -> &'static str {
     }
 }
 
-struct ReadOnlyAstVisitor {
+struct ReadOnlyAstVisitor<'a> {
+    allowed_tables: &'a [String],
+    cte_aliases: &'a [String],
     err: Option<String>,
 }
 
-impl Visitor for ReadOnlyAstVisitor {
+impl Visitor for ReadOnlyAstVisitor<'_> {
     type Break = ();
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> std::ops::ControlFlow<Self::Break> {
@@ -360,6 +387,24 @@ impl Visitor for ReadOnlyAstVisitor {
         let res = match factor {
             TableFactor::Function { name, .. } => check_forbidden_name(name),
             TableFactor::Table { name, args, .. } if args.is_some() => check_forbidden_name(name),
+            TableFactor::Table {
+                name, args: None, ..
+            } if !self.allowed_tables.is_empty() => {
+                let full_norm = normalize_full_name(name);
+                let base_norm = normalize_ident_base(name);
+                let is_cte = self.cte_aliases.iter().any(|c| c == &base_norm);
+                let is_allowed = self
+                    .allowed_tables
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(&full_norm));
+                if !is_cte && !is_allowed {
+                    Err(format!(
+                        "table '{full_norm}' is not in tenant allowed_sql_tables"
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
             _ => Ok(()),
         };
         if let Err(e) = res {
@@ -378,16 +423,38 @@ impl Visitor for ReadOnlyAstVisitor {
     }
 }
 
-fn inspect_query_readonly(query: &Query) -> Result<(), String> {
+fn collect_cte_aliases(query: &Query, out: &mut Vec<String>) {
+    if let Some(with) = &query.with {
+        for cte in &with.cte_tables {
+            let alias = cte
+                .alias
+                .name
+                .value
+                .trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']')
+                .to_lowercase();
+            out.push(alias);
+            collect_cte_aliases(&cte.query, out);
+        }
+    }
+}
+
+fn inspect_query_readonly(query: &Query, allowed_tables: &[String]) -> Result<(), String> {
     if !query.locks.is_empty() {
         return Err("locking SELECT clauses (FOR UPDATE/SHARE) are forbidden".to_string());
     }
     if let Some(with) = &query.with {
-        inspect_with_readonly(with)?;
+        inspect_with_readonly(with, allowed_tables)?;
     }
-    inspect_set_expr_readonly(&query.body)?;
+    inspect_set_expr_readonly(&query.body, allowed_tables)?;
 
-    let mut visitor = ReadOnlyAstVisitor { err: None };
+    let mut cte_aliases = Vec::new();
+    collect_cte_aliases(query, &mut cte_aliases);
+
+    let mut visitor = ReadOnlyAstVisitor {
+        allowed_tables,
+        cte_aliases: &cte_aliases,
+        err: None,
+    };
     let _ = query.visit(&mut visitor);
     if let Some(err) = visitor.err {
         return Err(err);
@@ -395,40 +462,40 @@ fn inspect_query_readonly(query: &Query) -> Result<(), String> {
     Ok(())
 }
 
-fn inspect_with_readonly(with: &With) -> Result<(), String> {
+fn inspect_with_readonly(with: &With, allowed_tables: &[String]) -> Result<(), String> {
     for cte in &with.cte_tables {
-        inspect_query_readonly(&cte.query)?;
+        inspect_query_readonly(&cte.query, allowed_tables)?;
     }
     Ok(())
 }
 
-fn inspect_set_expr_readonly(set_expr: &SetExpr) -> Result<(), String> {
+fn inspect_set_expr_readonly(set_expr: &SetExpr, allowed_tables: &[String]) -> Result<(), String> {
     match set_expr {
         SetExpr::Select(select) => {
             if select.into.is_some() {
                 return Err("SELECT INTO is forbidden".to_string());
             }
             for table in &select.from {
-                inspect_table_factor(&table.relation)?;
+                inspect_table_factor(&table.relation, allowed_tables)?;
                 for join in &table.joins {
-                    inspect_table_factor(&join.relation)?;
+                    inspect_table_factor(&join.relation, allowed_tables)?;
                 }
             }
             Ok(())
         }
-        SetExpr::Query(inner) => inspect_query_readonly(inner),
+        SetExpr::Query(inner) => inspect_query_readonly(inner, allowed_tables),
         SetExpr::SetOperation { left, right, .. } => {
-            inspect_set_expr_readonly(left)?;
-            inspect_set_expr_readonly(right)
+            inspect_set_expr_readonly(left, allowed_tables)?;
+            inspect_set_expr_readonly(right, allowed_tables)
         }
         SetExpr::Values(_) => Ok(()),
         other => Err(format!("unsupported query set expression: {other:?}")),
     }
 }
 
-fn inspect_table_factor(factor: &TableFactor) -> Result<(), String> {
+fn inspect_table_factor(factor: &TableFactor, allowed_tables: &[String]) -> Result<(), String> {
     match factor {
-        TableFactor::Derived { subquery, .. } => inspect_query_readonly(subquery),
+        TableFactor::Derived { subquery, .. } => inspect_query_readonly(subquery, allowed_tables),
         TableFactor::Function { name, .. } => check_forbidden_name(name),
         TableFactor::Table { name, args, .. } => {
             if args.is_some() {
@@ -439,9 +506,9 @@ fn inspect_table_factor(factor: &TableFactor) -> Result<(), String> {
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => {
-            inspect_table_factor(&table_with_joins.relation)?;
+            inspect_table_factor(&table_with_joins.relation, allowed_tables)?;
             for j in &table_with_joins.joins {
-                inspect_table_factor(&j.relation)?;
+                inspect_table_factor(&j.relation, allowed_tables)?;
             }
             Ok(())
         }
@@ -467,6 +534,19 @@ const FORBIDDEN_FUNCS: &[&str] = &[
     "pg_cancel_backend",
     "pg_reload_conf",
 ];
+
+fn normalize_full_name(name: &ObjectName) -> String {
+    name.0
+        .iter()
+        .map(|ident| {
+            ident
+                .value
+                .trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']')
+                .to_lowercase()
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
 
 fn normalize_ident_base(name: &ObjectName) -> String {
     name.0
@@ -602,19 +682,31 @@ mod tests {
 
     #[test]
     fn test_sql_ast_inspector() {
-        assert!(inspect_sql_readonly("SELECT id, revenue FROM sales WHERE id = 1").is_ok());
-        assert!(inspect_sql_readonly("WITH cte AS (SELECT 1 AS x) SELECT * FROM cte").is_ok());
-        assert!(inspect_sql_readonly("SELECT 1; /* innocent */ DROP TABLE users").is_err());
-        assert!(inspect_sql_readonly("DELETE FROM users").is_err());
-        assert!(inspect_sql_readonly("UPDATE users SET role='admin'").is_err());
-        assert!(inspect_sql_readonly("INSERT INTO users VALUES (1)").is_err());
-        assert!(inspect_sql_readonly("COPY users TO '/tmp/x'").is_err());
-        assert!(inspect_sql_readonly("SELECT * INTO evil_table FROM users").is_err());
-        assert!(inspect_sql_readonly("SELECT pg_sleep(10)").is_err());
-        assert!(inspect_sql_readonly(r#"SELECT "pg_sleep"(10)"#).is_err());
-        assert!(inspect_sql_readonly("SELECT pg_read_file('/etc/passwd')::text").is_err());
-        assert!(inspect_sql_readonly("SELECT * FROM pg_read_file('/etc/passwd')").is_err());
-        assert!(inspect_sql_readonly("SELECT FROM WHERE ???").is_err());
+        let tables = vec!["sales".to_string(), "orders_a".to_string()];
+        assert!(
+            inspect_sql_readonly("SELECT id, revenue FROM sales WHERE id = 1", &tables).is_ok()
+        );
+        assert!(
+            inspect_sql_readonly("WITH cte AS (SELECT 1 AS x) SELECT * FROM cte", &tables).is_ok()
+        );
+        assert!(inspect_sql_readonly("SELECT 1", &tables).is_ok());
+        assert!(inspect_sql_readonly("SELECT * FROM pg_shadow", &tables).is_err());
+        assert!(inspect_sql_readonly("SELECT * FROM orders_b", &tables).is_err());
+        assert!(
+            inspect_sql_readonly("SELECT 1; /* innocent */ DROP TABLE users", &tables).is_err()
+        );
+        assert!(inspect_sql_readonly("DELETE FROM users", &tables).is_err());
+        assert!(inspect_sql_readonly("UPDATE users SET role='admin'", &tables).is_err());
+        assert!(inspect_sql_readonly("INSERT INTO users VALUES (1)", &tables).is_err());
+        assert!(inspect_sql_readonly("COPY users TO '/tmp/x'", &tables).is_err());
+        assert!(inspect_sql_readonly("SELECT * INTO evil_table FROM users", &tables).is_err());
+        assert!(inspect_sql_readonly("SELECT pg_sleep(10)", &tables).is_err());
+        assert!(inspect_sql_readonly(r#"SELECT "pg_sleep"(10)"#, &tables).is_err());
+        assert!(inspect_sql_readonly("SELECT pg_read_file('/etc/passwd')::text", &tables).is_err());
+        assert!(
+            inspect_sql_readonly("SELECT * FROM pg_read_file('/etc/passwd')", &tables).is_err()
+        );
+        assert!(inspect_sql_readonly("SELECT FROM WHERE ???", &tables).is_err());
     }
 
     #[test]

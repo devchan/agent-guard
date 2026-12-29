@@ -31,6 +31,8 @@ pub struct AuditEventInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditRecord {
+    pub seq: u64,
+    pub instance_id: String,
     pub event_id: String,
     pub timestamp: String,
     pub trace_id: String,
@@ -52,14 +54,17 @@ pub struct AuditRecord {
 struct AuditState {
     path: PathBuf,
     prev_hash: String,
+    next_seq: u64,
 }
 
 #[derive(Clone)]
 pub struct AuditLogger {
     state: Arc<Mutex<AuditState>>,
     hmac_secret: Vec<u8>,
+    instance_id: String,
     otlp_endpoint: Option<String>,
     http: reqwest::Client,
+    fail_closed: bool,
 }
 
 impl AuditLogger {
@@ -67,6 +72,8 @@ impl AuditLogger {
         path: impl AsRef<Path>,
         hmac_secret: String,
         otlp_endpoint: Option<String>,
+        instance_id: String,
+        fail_closed: bool,
     ) -> std::io::Result<Self> {
         let path_buf = path.as_ref().to_path_buf();
         if let Some(parent) = path_buf.parent() {
@@ -75,28 +82,39 @@ impl AuditLogger {
             }
         }
 
-        let prev_hash = resume_prev_hash(&path_buf)?;
+        let secret_bytes = hmac_secret.into_bytes();
+        let (prev_hash, next_seq) = resume_and_verify_tail(&path_buf, &secret_bytes)?;
         Ok(Self {
             state: Arc::new(Mutex::new(AuditState {
                 path: path_buf,
                 prev_hash,
+                next_seq,
             })),
-            hmac_secret: hmac_secret.into_bytes(),
+            hmac_secret: secret_bytes,
+            instance_id,
             otlp_endpoint,
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(2))
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
+            fail_closed,
         })
     }
 
-    pub async fn log_event(&self, input: AuditEventInput) {
+    pub fn is_fail_closed(&self) -> bool {
+        self.fail_closed
+    }
+
+    pub async fn log_event(&self, input: AuditEventInput) -> Result<(), String> {
         let event_id = uuid::Uuid::new_v4().to_string();
         let timestamp = chrono::Utc::now().to_rfc3339();
 
         let record = {
             let mut guard = self.state.lock().await;
+            let seq = guard.next_seq;
             let unsigned = json!({
+                "seq": seq,
+                "instance_id": self.instance_id,
                 "event_id": event_id,
                 "timestamp": timestamp,
                 "trace_id": input.trace_id,
@@ -128,29 +146,18 @@ impl AuditLogger {
             let full_canon = canonical_json(&full_val);
             let next_hash = sha256_hex(full_canon.as_bytes());
 
-            match OpenOptions::new()
+            let mut file = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&guard.path)
-            {
-                Ok(mut file) => {
-                    if let Err(err) = writeln!(file, "{full_canon}") {
-                        tracing::error!(
-                            error = %err,
-                            path = %guard.path.display(),
-                            "failed to write audit log entry"
-                        );
-                    }
-                }
-                Err(err) => {
-                    tracing::error!(
-                        error = %err,
-                        path = %guard.path.display(),
-                        "failed to open audit log file"
-                    );
-                }
-            }
+                .map_err(|e| format!("failed to open audit log: {e}"))?;
+            writeln!(file, "{full_canon}")
+                .map_err(|e| format!("failed to write audit log: {e}"))?;
+            file.flush()
+                .map_err(|e| format!("failed to flush audit log: {e}"))?;
+
             guard.prev_hash = next_hash;
+            guard.next_seq = seq + 1;
 
             serde_json::from_value::<AuditRecord>(full_val).ok()
         };
@@ -158,6 +165,7 @@ impl AuditLogger {
         if let Some(rec) = record {
             self.emit_otlp(&rec);
         }
+        Ok(())
     }
 
     fn emit_otlp(&self, rec: &AuditRecord) {
@@ -166,6 +174,7 @@ impl AuditLogger {
                 "resource": {
                     "attributes": [
                         {"key": "service.name", "value": {"stringValue": "agent-guard-gateway"}},
+                        {"key": "service.instance.id", "value": {"stringValue": rec.instance_id}},
                         {"key": "tenant.id", "value": {"stringValue": rec.tenant_id}}
                     ]
                 },
@@ -176,6 +185,7 @@ impl AuditLogger {
                         "traceId": rec.trace_id,
                         "body": {"stringValue": format!("{} {} {}", rec.decision, rec.tool, rec.policy_rule)},
                         "attributes": [
+                            {"key": "audit.seq", "value": {"intValue": rec.seq}},
                             {"key": "enduser.id", "value": {"stringValue": rec.sub}},
                             {"key": "mcp.session_id", "value": {"stringValue": rec.session_id}},
                             {"key": "mcp.tool", "value": {"stringValue": rec.tool}},
@@ -188,6 +198,7 @@ impl AuditLogger {
         });
 
         tracing::info!(
+            seq = rec.seq,
             event_id = %rec.event_id,
             tenant_id = %rec.tenant_id,
             sub = %rec.sub,
@@ -209,29 +220,60 @@ impl AuditLogger {
     }
 }
 
-fn resume_prev_hash(path: &Path) -> std::io::Result<String> {
+fn resume_and_verify_tail(path: &Path, hmac_secret: &[u8]) -> std::io::Result<(String, u64)> {
     if !path.exists() {
-        return Ok("0".repeat(64));
+        return Ok(("0".repeat(64), 1));
     }
     let file = fs::File::open(path)?;
     let reader = BufReader::new(file);
     let mut last_line: Option<String> = None;
+    let mut count: u64 = 0;
     for line in reader.lines() {
         let l = line?;
         if !l.trim().is_empty() {
             last_line = Some(l);
+            count += 1;
         }
     }
     match last_line {
-        None => Ok("0".repeat(64)),
+        None => Ok(("0".repeat(64), 1)),
         Some(line) => {
-            let val: Value = serde_json::from_str(&line).map_err(|e| {
+            let mut val: Value = serde_json::from_str(&line).map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("corrupt last audit line: {e}"),
                 )
             })?;
-            Ok(sha256_hex(canonical_json(&val).as_bytes()))
+            let obj = val.as_object_mut().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "tail entry not an object")
+            })?;
+            let actual_hmac = obj
+                .remove("entry_hmac")
+                .and_then(|v| v.as_str().map(str::to_string))
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "tail audit entry missing entry_hmac",
+                    )
+                })?;
+
+            let unsigned_canon = canonical_json(&Value::Object(obj.clone()));
+            let mut mac =
+                HmacSha256::new_from_slice(hmac_secret).expect("HMAC accepts any key size");
+            mac.update(unsigned_canon.as_bytes());
+            let expected_hmac = hex::encode(mac.finalize().into_bytes());
+            if actual_hmac != expected_hmac {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "tail audit entry failed HMAC verification on startup",
+                ));
+            }
+            let seq = obj.get("seq").and_then(|v| v.as_u64()).unwrap_or(count);
+            obj.insert("entry_hmac".to_string(), Value::String(actual_hmac));
+            Ok((
+                sha256_hex(canonical_json(&Value::Object(obj.clone())).as_bytes()),
+                seq + 1,
+            ))
         }
     }
 }

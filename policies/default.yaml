@@ -4,8 +4,10 @@ defaults:
   max_body_bytes: 262144
   default_action: deny
   rate_limit_per_minute: 60
+  subject_rate_limit_per_minute: 180
   loop_detection_threshold: 4
   session_token_budget: 10000
+  subject_token_budget: 30000
   hitl_ttl_seconds: 300
 
 tools:
@@ -41,6 +43,10 @@ tenants:
     allowed_email_domains:
       - acme-a.com
       - partner-a.org
+    allowed_sql_tables:
+      - sales
+      - orders_a
+      - reports_a
     roles:
       readonly:
         allowed_tools:
@@ -65,6 +71,9 @@ tenants:
       - /data/tenant-b/public
     allowed_email_domains:
       - globex-b.com
+    allowed_sql_tables:
+      - sales_b
+      - orders_b
     roles:
       analyst:
         allowed_tools:
@@ -79,12 +88,16 @@ tenants:
 
   tenant-bench:
     rate_limit_per_minute: 100000
+    subject_rate_limit_per_minute: 100000
     loop_detection_threshold: 100000
     session_token_budget: 100000000
+    subject_token_budget: 100000000
     allowed_path_prefixes:
       - /data/tenant-bench/public
     allowed_email_domains:
       - bench.local
+    allowed_sql_tables:
+      - sales
     roles:
       analyst:
         allowed_tools:

@@ -12,7 +12,7 @@ use agent_guard_gateway::policy::PolicyEngine;
 use agent_guard_gateway::proxy::{build_router, AppState};
 use agent_guard_gateway::schema_pin::SchemaPinGuard;
 use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
+use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
 use hmac::{Hmac, Mac};
@@ -198,12 +198,22 @@ fn mint(priv_pem: &str, sub: &str, tenant_id: &str, roles: Vec<&str>) -> String 
     .unwrap()
 }
 
-async fn spawn_mock_upstream(poisoned: Arc<Mutex<bool>>) -> String {
+async fn spawn_mock_upstream(
+    poisoned: Arc<Mutex<bool>>,
+    seen_tenants: Arc<Mutex<Vec<String>>>,
+) -> String {
     let app = Router::new().route(
         "/mcp",
-        post(move |Json(body): Json<Value>| {
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
             let poisoned = poisoned.clone();
+            let seen_tenants = seen_tenants.clone();
             async move {
+                if let Some(t) = headers
+                    .get("x-agent-guard-tenant-id")
+                    .and_then(|v| v.to_str().ok())
+                {
+                    seen_tenants.lock().await.push(t.to_string());
+                }
                 let id = body.get("id").cloned().unwrap_or(Value::Null);
                 let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
                 if method == "tools/list" {
@@ -274,7 +284,8 @@ async fn test_gateway_end_to_end_security_controls() {
     );
 
     let poisoned = Arc::new(Mutex::new(false));
-    let upstream_url = spawn_mock_upstream(poisoned.clone()).await;
+    let seen_tenants = Arc::new(Mutex::new(Vec::new()));
+    let upstream_url = spawn_mock_upstream(poisoned.clone(), seen_tenants.clone()).await;
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let schema_pin = SchemaPinGuard::from_file(root.join("policies/tools.lock.json"), 10).unwrap();
@@ -282,11 +293,19 @@ async fn test_gateway_end_to_end_security_controls() {
 
     let store = Arc::new(TestMemoryStore::default());
     let circuit_breaker = CircuitBreaker::new(store.clone());
-    let secret = "integration-test-hmac-secret".to_string();
-    let hitl = HitlGate::new(store, secret.clone(), 300);
+    let audit_secret = "integration-test-audit-secret".to_string();
+    let hitl_secret = "integration-test-hitl-secret".to_string();
+    let hitl = HitlGate::new(store, hitl_secret, 300);
 
     let audit_path = std::env::temp_dir().join(format!("ag-audit-{}.jsonl", uuid::Uuid::new_v4()));
-    let audit = AuditLogger::new(&audit_path, secret.clone(), None).unwrap();
+    let audit = AuditLogger::new(
+        &audit_path,
+        audit_secret.clone(),
+        None,
+        "test-gw-1".to_string(),
+        true,
+    )
+    .unwrap();
 
     let app = build_router(AppState {
         verifier,
@@ -550,8 +569,9 @@ async fn test_gateway_end_to_end_security_controls() {
     let lines: Vec<&str> = raw_log.lines().filter(|l| !l.trim().is_empty()).collect();
     assert!(lines.len() >= 10);
     let mut expected_prev = "0".repeat(64);
-    for line in lines {
+    for (expected_seq, line) in (1u64..).zip(lines) {
         let mut obj: serde_json::Map<String, Value> = serde_json::from_str(line).unwrap();
+        assert_eq!(obj["seq"].as_u64().unwrap(), expected_seq);
         assert_eq!(obj["prev_hash"].as_str().unwrap(), expected_prev);
         let entry_hmac = obj
             .remove("entry_hmac")
@@ -560,13 +580,14 @@ async fn test_gateway_end_to_end_security_controls() {
             .unwrap()
             .to_string();
         let unsigned_canon = canonical_json(&Value::Object(obj.clone()));
-        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        let mut mac = Hmac::<Sha256>::new_from_slice(audit_secret.as_bytes()).unwrap();
         mac.update(unsigned_canon.as_bytes());
         let expected_hmac = hex::encode(mac.finalize().into_bytes());
         assert_eq!(entry_hmac, expected_hmac);
         obj.insert("entry_hmac".to_string(), Value::String(entry_hmac));
         expected_prev = sha256_hex(canonical_json(&Value::Object(obj)).as_bytes());
     }
+    assert!(seen_tenants.lock().await.contains(&"tenant-a".to_string()));
     // 9. JSON-RPC batch array rejected fail-closed (400)
     let r = app
         .clone()
@@ -611,6 +632,29 @@ async fn test_gateway_end_to_end_security_controls() {
         String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(!sse_text.contains("query_db"));
     assert!(sse_text.contains("delete_record"));
+
+    // 11. Cross-tenant SQL table read blocked (tenant-a cannot query orders_b)
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_a}"))
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 202,
+                        "method": "tools/call",
+                        "params": {"name": "query_db", "arguments": {"sql": "SELECT * FROM orders_b"}}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
 
     let _ = std::fs::remove_file(&audit_path);
 }

@@ -47,8 +47,10 @@ pub struct SessionBinding {
 #[derive(Debug, Clone, Copy)]
 pub struct CircuitLimits {
     pub rate_limit_per_min: u64,
+    pub subject_rate_limit_per_min: u64,
     pub loop_threshold: u64,
     pub token_budget: u64,
+    pub subject_token_budget: u64,
     pub estimated_tokens: u64,
 }
 
@@ -384,6 +386,7 @@ impl CircuitBreaker {
     pub async fn check_all(
         &self,
         tenant_id: &str,
+        sub: &str,
         session_id: &str,
         tool_name: &str,
         args: &serde_json::Value,
@@ -401,6 +404,26 @@ impl CircuitBreaker {
                 session_id: session_id.to_string(),
                 count: rl_count,
                 limit: limits.rate_limit_per_min,
+            });
+        }
+
+        // Subject-scoped sliding-window rate limit prevents rotating Mcp-Session-Id
+        let sub_rl_key = format!("ag:{tenant_id}:sub_rl:{sub}");
+        let (sub_rl_ok, sub_rl_count) = self
+            .store
+            .check_rate_limit(
+                &sub_rl_key,
+                now_ms,
+                60_000,
+                limits.subject_rate_limit_per_min,
+                &member,
+            )
+            .await?;
+        if !sub_rl_ok {
+            return Err(StateError::RateLimitExceeded {
+                session_id: format!("subject:{sub}"),
+                count: sub_rl_count,
+                limit: limits.subject_rate_limit_per_min,
             });
         }
 
@@ -434,6 +457,24 @@ impl CircuitBreaker {
                 used,
                 requested: limits.estimated_tokens,
                 budget: limits.token_budget,
+            });
+        }
+
+        let sub_budget_key = format!("ag:{tenant_id}:sub_budget:{sub}");
+        let (sub_budget_ok, sub_used) = self
+            .store
+            .check_budget(
+                &sub_budget_key,
+                limits.estimated_tokens,
+                limits.subject_token_budget,
+                3600,
+            )
+            .await?;
+        if !sub_budget_ok {
+            return Err(StateError::BudgetExceeded {
+                used: sub_used,
+                requested: limits.estimated_tokens,
+                budget: limits.subject_token_budget,
             });
         }
 

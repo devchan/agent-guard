@@ -1,6 +1,6 @@
 # `agent-guard` Compliance & Governance Report
 
-- **Generated:** `2026-12-29T16:52:42.673773+00:00`
+- **Generated:** `2026-12-29T17:12:02.719734+00:00`
 - **Overall Status:** PASS
 - **Policy File:** `../policies/default.yaml`
 - **Tools Lockfile:** `../policies/tools.lock.json`

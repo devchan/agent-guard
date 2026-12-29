@@ -25,6 +25,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cfg.oidc_jwks_url.clone(),
         cfg.oidc_issuer.clone(),
         cfg.oidc_audience.clone(),
+        cfg.jwks_cache_ttl_secs,
+        cfg.jwks_refresh_cooldown_secs,
     );
     if let Err(e) = verifier.refresh_jwks().await {
         tracing::warn!(error = %e, "initial JWKS fetch failed; will retry on first request");
@@ -38,13 +40,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let circuit_breaker = CircuitBreaker::new(store.clone());
     let hitl = HitlGate::new(
         store,
-        cfg.audit_hmac_secret.clone(),
+        cfg.hitl_hmac_secret.clone(),
         policy.defaults().hitl_ttl_seconds,
     );
     let audit = AuditLogger::new(
         &cfg.audit_log_path,
         cfg.audit_hmac_secret.clone(),
         cfg.otlp_http_endpoint.clone(),
+        cfg.instance_id.clone(),
+        cfg.audit_fail_closed,
     )?;
 
     let state = AppState {
@@ -61,7 +65,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = build_router(state);
     let listener = TcpListener::bind(&cfg.bind_addr).await?;
-    tracing::info!(bind_addr = %cfg.bind_addr, "agent-guard gateway listening");
+    tracing::info!(
+        bind_addr = %cfg.bind_addr,
+        instance_id = %cfg.instance_id,
+        "agent-guard gateway listening"
+    );
     axum::serve(listener, app).await?;
     Ok(())
 }

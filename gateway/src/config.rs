@@ -22,9 +22,14 @@ pub struct GatewayConfig {
     pub tools_lock_path: String,
     pub audit_log_path: String,
     pub audit_hmac_secret: String,
+    pub hitl_hmac_secret: String,
     pub otlp_http_endpoint: Option<String>,
     pub max_body_bytes: usize,
     pub schema_verify_ttl_ms: u64,
+    pub jwks_cache_ttl_secs: u64,
+    pub jwks_refresh_cooldown_secs: u64,
+    pub audit_fail_closed: bool,
+    pub instance_id: String,
 }
 
 impl GatewayConfig {
@@ -34,24 +39,30 @@ impl GatewayConfig {
             .filter(|s| !s.trim().is_empty())
             .ok_or(ConfigError::MissingEnv("AUDIT_HMAC_SECRET"))?;
 
-        let max_body_bytes = match env::var("MAX_BODY_BYTES") {
-            Ok(v) if !v.trim().is_empty() => v
-                .parse::<usize>()
-                .map_err(|_| ConfigError::InvalidInt("MAX_BODY_BYTES", v))?,
-            _ => 262_144,
-        };
+        let hitl_hmac_secret = env::var("HITL_HMAC_SECRET")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(ConfigError::MissingEnv("HITL_HMAC_SECRET"))?;
 
-        let schema_verify_ttl_ms = match env::var("SCHEMA_VERIFY_TTL_MS") {
-            Ok(v) if !v.trim().is_empty() => v
-                .parse::<u64>()
-                .map_err(|_| ConfigError::InvalidInt("SCHEMA_VERIFY_TTL_MS", v))?,
-            _ => 250,
-        };
+        let max_body_bytes = parse_u64_env("MAX_BODY_BYTES", 262_144)? as usize;
+        let schema_verify_ttl_ms = parse_u64_env("SCHEMA_VERIFY_TTL_MS", 250)?;
+        let jwks_cache_ttl_secs = parse_u64_env("JWKS_CACHE_TTL_SECS", 300)?;
+        let jwks_refresh_cooldown_secs = parse_u64_env("JWKS_REFRESH_COOLDOWN_SECS", 10)?;
+
+        let audit_fail_closed = env::var("AUDIT_FAIL_CLOSED")
+            .ok()
+            .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
+            .unwrap_or(true);
 
         let otlp_http_endpoint = env::var("OTLP_HTTP_ENDPOINT")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+
+        let instance_id = env_or(
+            "GATEWAY_INSTANCE_ID",
+            &uuid::Uuid::new_v4().simple().to_string(),
+        );
 
         Ok(Self {
             bind_addr: env_or("BIND_ADDR", "0.0.0.0:8080"),
@@ -67,10 +78,25 @@ impl GatewayConfig {
             tools_lock_path: env_or("TOOLS_LOCK_PATH", "../policies/tools.lock.json"),
             audit_log_path: env_or("AUDIT_LOG_PATH", "./audit-data/audit.jsonl"),
             audit_hmac_secret,
+            hitl_hmac_secret,
             otlp_http_endpoint,
             max_body_bytes,
             schema_verify_ttl_ms,
+            jwks_cache_ttl_secs,
+            jwks_refresh_cooldown_secs,
+            audit_fail_closed,
+            instance_id,
         })
+    }
+}
+
+fn parse_u64_env(key: &'static str, default: u64) -> Result<u64, ConfigError> {
+    match env::var(key) {
+        Ok(v) if !v.trim().is_empty() => v
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| ConfigError::InvalidInt(key, v)),
+        _ => Ok(default),
     }
 }
 
