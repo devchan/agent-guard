@@ -104,7 +104,12 @@ def demo_cmd(
     secret_env: Annotated[str, typer.Option("--secret-env")] = "AUDIT_HMAC_SECRET",
 ) -> None:
     """Run all 6 attack-vs-fix live demos."""
-    secret = os.getenv(secret_env, "dev-super-secret-audit-hmac-key-change-in-prod")
+    secret = os.getenv(secret_env, "")
+    if audit_log and audit_log.exists() and not secret:
+        console.print(
+            f"[red]ERROR:[/red] {secret_env} must be set when verifying {audit_log}"
+        )
+        raise typer.Exit(1)
     ok = asyncio.run(
         run_all_demos(
             gateway_url, oidc_url, direct_mcp_url, admin_mcp_url, audit_log, secret
@@ -143,7 +148,12 @@ def compliance_report_cmd(
     secret_env: Annotated[str, typer.Option("--secret-env")] = "AUDIT_HMAC_SECRET",
 ) -> None:
     """Generate NIST AI RMF + EU AI Act + OWASP MCP Top 10 compliance report."""
-    secret = os.getenv(secret_env, "dev-super-secret-audit-hmac-key-change-in-prod")
+    secret = os.getenv(secret_env, "")
+    if audit_log and audit_log.exists() and not secret:
+        console.print(
+            f"[red]ERROR:[/red] {secret_env} must be set when verifying {audit_log}"
+        )
+        raise typer.Exit(1)
     checks, all_passed = generate_compliance_report(
         output, policy, tools_lock, audit_log, secret
     )

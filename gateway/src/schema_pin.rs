@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::canonical::{canonical_json, sha256_hex};
 
@@ -68,6 +68,7 @@ struct CachedVerification {
 pub struct SchemaPinGuard {
     pinned: Arc<HashMap<String, String>>,
     cache: Arc<RwLock<HashMap<String, CachedVerification>>>,
+    refresh_lock: Arc<Mutex<()>>,
     ttl: Duration,
 }
 
@@ -79,8 +80,13 @@ impl SchemaPinGuard {
         Ok(Self {
             pinned: Arc::new(pinned),
             cache: Arc::new(RwLock::new(HashMap::new())),
+            refresh_lock: Arc::new(Mutex::new(())),
             ttl: Duration::from_millis(ttl_ms),
         })
+    }
+
+    pub async fn lock_refresh(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.refresh_lock.lock().await
     }
 
     pub fn compute_tool_digest(tool: &Value) -> Result<String, SchemaPinError> {

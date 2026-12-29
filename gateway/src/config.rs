@@ -24,6 +24,8 @@ pub struct GatewayConfig {
     pub audit_hmac_secret: String,
     pub hitl_hmac_secret: String,
     pub otlp_http_endpoint: Option<String>,
+    pub otlp_stdout: bool,
+    pub cors_allowed_origins: Vec<String>,
     pub max_body_bytes: usize,
     pub schema_verify_ttl_ms: u64,
     pub jwks_cache_ttl_secs: u64,
@@ -59,6 +61,22 @@ impl GatewayConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        let otlp_stdout = env::var("OTLP_STDOUT")
+            .ok()
+            .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+            .unwrap_or(false);
+
+        let cors_allowed_origins = env::var("CORS_ALLOWED_ORIGINS")
+            .ok()
+            .map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|o| !o.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let instance_id = env_or(
             "GATEWAY_INSTANCE_ID",
             &uuid::Uuid::new_v4().simple().to_string(),
@@ -80,6 +98,8 @@ impl GatewayConfig {
             audit_hmac_secret,
             hitl_hmac_secret,
             otlp_http_endpoint,
+            otlp_stdout,
+            cors_allowed_origins,
             max_body_bytes,
             schema_verify_ttl_ms,
             jwks_cache_ttl_secs,

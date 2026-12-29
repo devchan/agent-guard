@@ -64,6 +64,7 @@ services:
       OIDC_JWKS_URL: "http://mock-oidc:8081/.well-known/jwks.json"
       OIDC_ISSUER: "http://mock-oidc:8081"
       OIDC_AUDIENCE: "agent-guard-mcp"
+      # LOCAL DEMO DEFAULTS ONLY — override via .env or secrets manager in production
       REDIS_URL: "redis://:${REDIS_PASSWORD:-dev-redis-secret-change-in-prod}@redis:6379"
       POLICY_PATH: "/app/policies/default.yaml"
       TOOLS_LOCK_PATH: "/app/policies/tools.lock.json"
@@ -71,6 +72,7 @@ services:
       AUDIT_HMAC_SECRET: "${AUDIT_HMAC_SECRET:-dev-super-secret-audit-hmac-key-change-in-prod}"
       HITL_HMAC_SECRET: "${HITL_HMAC_SECRET:-dev-separate-hitl-hmac-secret-change-in-prod}"
       AUDIT_FAIL_CLOSED: "true"
+      OTLP_STDOUT: "false"
       JWKS_CACHE_TTL_SECS: "300"
       JWKS_REFRESH_COOLDOWN_SECS: "10"
       MAX_BODY_BYTES: "262144"

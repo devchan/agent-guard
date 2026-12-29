@@ -284,18 +284,28 @@ impl PolicyEngine {
                     return PolicyDecision::deny("outbound_email_allowlist", "MCP06", reason);
                 }
                 if let Some(finding) = self.scan_value_for_secrets(args) {
+                    let owasp = if finding == "prompt_injection_marker" {
+                        "MCP06"
+                    } else {
+                        "MCP01"
+                    };
                     return PolicyDecision::deny(
                         "outbound_secret_exfil_guard",
-                        "MCP06",
+                        owasp,
                         format!("sensitive/injection pattern detected: {finding}"),
                     );
                 }
             }
             "outbound_exfil" => {
                 if let Some(finding) = self.scan_value_for_secrets(args) {
+                    let owasp = if finding == "prompt_injection_marker" {
+                        "MCP06"
+                    } else {
+                        "MCP01"
+                    };
                     return PolicyDecision::deny(
                         "outbound_secret_exfil_guard",
-                        "MCP06",
+                        owasp,
                         format!("sensitive/injection pattern detected: {finding}"),
                     );
                 }
@@ -306,18 +316,23 @@ impl PolicyEngine {
         PolicyDecision::allow("policy_allow", &tool_meta.risk, tool_meta.estimated_tokens)
     }
 
+    fn scan_str_for_secrets(&self, s: &str) -> Option<&'static str> {
+        for (name, re) in self.secret_patterns.iter() {
+            if re.is_match(s) {
+                return Some(name);
+            }
+        }
+        None
+    }
+
     fn scan_value_for_secrets(&self, val: &Value) -> Option<&'static str> {
         match val {
-            Value::String(s) => {
-                for (name, re) in self.secret_patterns.iter() {
-                    if re.is_match(s) {
-                        return Some(name);
-                    }
-                }
-                None
-            }
+            Value::String(s) => self.scan_str_for_secrets(s),
             Value::Array(arr) => arr.iter().find_map(|v| self.scan_value_for_secrets(v)),
-            Value::Object(map) => map.values().find_map(|v| self.scan_value_for_secrets(v)),
+            Value::Object(map) => map.iter().find_map(|(k, v)| {
+                self.scan_str_for_secrets(k)
+                    .or_else(|| self.scan_value_for_secrets(v))
+            }),
             _ => None,
         }
     }
@@ -600,6 +615,9 @@ pub fn inspect_path_jailed(raw_path: &str, allowed_prefixes: &[String]) -> Resul
         decoded = next;
     }
 
+    if decoded.contains('%') {
+        return Err("residual percent-encoding rejected fail-closed".to_string());
+    }
     if decoded.contains('\\') {
         return Err("backslash not permitted in POSIX path".to_string());
     }
@@ -727,6 +745,11 @@ mod tests {
         assert!(
             inspect_path_jailed("/data/tenant-a/public/%252e%252e/secret.txt", &prefixes).is_err()
         );
+        assert!(inspect_path_jailed(
+            "/data/tenant-a/public/%2525252e%2525252e/secret.txt",
+            &prefixes
+        )
+        .is_err());
         assert!(inspect_path_jailed("/data/tenant-a/public/file.txt%00.png", &prefixes).is_err());
         assert!(inspect_path_jailed("/data/tenant-a/public-evil/x.txt", &prefixes).is_err());
         assert!(inspect_path_jailed("/data/tenant-b/public/x.txt", &prefixes).is_err());
@@ -765,5 +788,13 @@ mod tests {
             &json!({"to": "bob@acme-a.com", "subject": "keys", "body": "sk-live-abcdef1234567890"}),
         );
         assert!(!d4.allowed);
+
+        // Secret placed inside JSON object key must also be blocked
+        let d5 = engine.evaluate_tool_call(
+            &analyst,
+            "send_email",
+            &json!({"to": "bob@acme-a.com", "subject": "ok", "body": "ok", "AKIAIOSFODNN7EXAMPLE": "1"}),
+        );
+        assert!(!d5.allowed);
     }
 }

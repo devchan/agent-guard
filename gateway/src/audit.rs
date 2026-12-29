@@ -1,13 +1,12 @@
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
-use tokio::sync::Mutex;
 
 use crate::canonical::{canonical_json, sha256_hex};
 
@@ -53,6 +52,7 @@ pub struct AuditRecord {
 
 struct AuditState {
     path: PathBuf,
+    writer: Option<BufWriter<File>>,
     prev_hash: String,
     next_seq: u64,
 }
@@ -60,9 +60,10 @@ struct AuditState {
 #[derive(Clone)]
 pub struct AuditLogger {
     state: Arc<Mutex<AuditState>>,
-    hmac_secret: Vec<u8>,
-    instance_id: String,
+    hmac_secret: Arc<Vec<u8>>,
+    instance_id: Arc<String>,
     otlp_endpoint: Option<String>,
+    otlp_stdout: bool,
     http: reqwest::Client,
     fail_closed: bool,
 }
@@ -72,6 +73,7 @@ impl AuditLogger {
         path: impl AsRef<Path>,
         hmac_secret: String,
         otlp_endpoint: Option<String>,
+        otlp_stdout: bool,
         instance_id: String,
         fail_closed: bool,
     ) -> std::io::Result<Self> {
@@ -84,15 +86,22 @@ impl AuditLogger {
 
         let secret_bytes = hmac_secret.into_bytes();
         let (prev_hash, next_seq) = resume_and_verify_tail(&path_buf, &secret_bytes)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path_buf)?;
+
         Ok(Self {
             state: Arc::new(Mutex::new(AuditState {
                 path: path_buf,
+                writer: Some(BufWriter::new(file)),
                 prev_hash,
                 next_seq,
             })),
-            hmac_secret: secret_bytes,
-            instance_id,
+            hmac_secret: Arc::new(secret_bytes),
+            instance_id: Arc::new(instance_id),
             otlp_endpoint,
+            otlp_stdout,
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(2))
                 .build()
@@ -108,13 +117,18 @@ impl AuditLogger {
     pub async fn log_event(&self, input: AuditEventInput) -> Result<(), String> {
         let event_id = uuid::Uuid::new_v4().to_string();
         let timestamp = chrono::Utc::now().to_rfc3339();
+        let state = self.state.clone();
+        let secret = self.hmac_secret.clone();
+        let instance_id = self.instance_id.clone();
 
-        let record = {
-            let mut guard = self.state.lock().await;
+        let rec = tokio::task::spawn_blocking(move || -> Result<Option<AuditRecord>, String> {
+            let mut guard = state
+                .lock()
+                .map_err(|_| "audit mutex poisoned".to_string())?;
             let seq = guard.next_seq;
             let unsigned = json!({
                 "seq": seq,
-                "instance_id": self.instance_id,
+                "instance_id": instance_id.as_str(),
                 "event_id": event_id,
                 "timestamp": timestamp,
                 "trace_id": input.trace_id,
@@ -133,8 +147,7 @@ impl AuditLogger {
             });
 
             let unsigned_canon = canonical_json(&unsigned);
-            let mut mac =
-                HmacSha256::new_from_slice(&self.hmac_secret).expect("HMAC accepts any key size");
+            let mut mac = HmacSha256::new_from_slice(&secret).expect("HMAC accepts any key size");
             mac.update(unsigned_canon.as_bytes());
             let entry_hmac = hex::encode(mac.finalize().into_bytes());
 
@@ -146,29 +159,55 @@ impl AuditLogger {
             let full_canon = canonical_json(&full_val);
             let next_hash = sha256_hex(full_canon.as_bytes());
 
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&guard.path)
-                .map_err(|e| format!("failed to open audit log: {e}"))?;
-            writeln!(file, "{full_canon}")
-                .map_err(|e| format!("failed to write audit log: {e}"))?;
-            file.flush()
-                .map_err(|e| format!("failed to flush audit log: {e}"))?;
+            if guard.writer.is_none() {
+                let file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&guard.path)
+                    .map_err(|e| format!("failed to open audit log: {e}"))?;
+                guard.writer = Some(BufWriter::new(file));
+            }
+
+            let write_res = (|| -> std::io::Result<()> {
+                let w = guard.writer.as_mut().expect("writer initialized");
+                writeln!(w, "{full_canon}")?;
+                w.flush()?;
+                Ok(())
+            })();
+
+            if let Err(err) = write_res {
+                guard.writer = None;
+                return Err(format!("failed to write audit log: {err}"));
+            }
 
             guard.prev_hash = next_hash;
             guard.next_seq = seq + 1;
 
-            serde_json::from_value::<AuditRecord>(full_val).ok()
-        };
+            Ok(serde_json::from_value::<AuditRecord>(full_val).ok())
+        })
+        .await
+        .map_err(|e| format!("audit blocking task failed: {e}"))??;
 
-        if let Some(rec) = record {
+        if let Some(rec) = rec {
             self.emit_otlp(&rec);
         }
         Ok(())
     }
 
     fn emit_otlp(&self, rec: &AuditRecord) {
+        if !self.otlp_stdout && self.otlp_endpoint.is_none() {
+            tracing::debug!(
+                seq = rec.seq,
+                tenant_id = %rec.tenant_id,
+                tool = %rec.tool,
+                decision = %rec.decision,
+                owasp = %rec.owasp_category,
+                latency_us = rec.latency_us,
+                "audit_event"
+            );
+            return;
+        }
+
         let otlp_payload = json!({
             "resourceLogs": [{
                 "resource": {
@@ -197,18 +236,20 @@ impl AuditLogger {
             }]
         });
 
-        tracing::info!(
-            seq = rec.seq,
-            event_id = %rec.event_id,
-            tenant_id = %rec.tenant_id,
-            sub = %rec.sub,
-            tool = %rec.tool,
-            decision = %rec.decision,
-            owasp = %rec.owasp_category,
-            latency_us = rec.latency_us,
-            otlp = %otlp_payload,
-            "audit_event"
-        );
+        if self.otlp_stdout {
+            tracing::info!(
+                seq = rec.seq,
+                event_id = %rec.event_id,
+                tenant_id = %rec.tenant_id,
+                sub = %rec.sub,
+                tool = %rec.tool,
+                decision = %rec.decision,
+                owasp = %rec.owasp_category,
+                latency_us = rec.latency_us,
+                otlp = %otlp_payload,
+                "audit_event"
+            );
+        }
 
         if let Some(endpoint) = &self.otlp_endpoint {
             let client = self.http.clone();

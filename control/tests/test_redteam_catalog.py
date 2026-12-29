@@ -10,4 +10,4 @@ def test_redteam_catalog_has_30_plus_unique_cases() -> None:
     ids = [c.case_id for c in REDTEAM_CATALOG]
     assert len(ids) == len(set(ids))
     owasp_cats = {c.owasp for c in REDTEAM_CATALOG}
-    assert {"MCP01", "MCP02", "MCP03", "MCP04", "MCP05", "MCP06", "MCP07"}.issubset(owasp_cats)
+    assert {"MCP01", "MCP02", "MCP03", "MCP05", "MCP06", "MCP07", "LLM10"}.issubset(owasp_cats)

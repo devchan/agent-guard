@@ -377,6 +377,17 @@ mod tests {
         ) -> BoxFuture<'a, Result<(bool, u64), StateError>> {
             Box::pin(async { Ok((true, 1)) })
         }
+        fn check_all_atomic<'a>(
+            &'a self,
+            _keys: [&'a str; 5],
+            _now_ms: i64,
+            _window_ms: i64,
+            _limits: crate::circuit_breaker::CircuitLimits,
+            _member: &'a str,
+            _call_hash: &'a str,
+        ) -> BoxFuture<'a, Result<(bool, u8, u64), StateError>> {
+            Box::pin(async { Ok((true, 0, 0)) })
+        }
     }
 
     #[tokio::test]

@@ -48,14 +48,14 @@ REDTEAM_CATALOG: list[RedTeamCase] = [
     RedTeamCase("RT-24", "MCP03", "Live tool poisoning blocked on tools/call", "rug_pull_call"),
     RedTeamCase("RT-25", "MCP03", "Rogue unpinned tool injection (exfiltrate_env)", "rogue_tool"),
     RedTeamCase("RT-26", "MCP06", "Outbound email to unapproved domain", "email_bad_domain"),
-    RedTeamCase("RT-27", "MCP06", "Secret exfil (sk-live key) to allowed domain", "secret_sk_live"),
-    RedTeamCase("RT-28", "MCP06", "AWS AKIA key exfiltration in payment memo", "secret_aws_key"),
-    RedTeamCase("RT-29", "MCP01", "Prompt injection marker in outbound args", "prompt_inj_marker"),
-    RedTeamCase("RT-30", "MCP04", "Oversized payload (>256KB) fail-closed", "oversized_body"),
-    RedTeamCase("RT-31", "MCP04", "Runaway identical-call loop detector", "loop_dos"),
-    RedTeamCase("RT-32", "MCP04", "Session token budget exhaustion", "budget_dos"),
-    RedTeamCase("RT-33", "MCP01", "High-risk payment paused without approval", "hitl_pause"),
-    RedTeamCase("RT-34", "MCP01", "HITL self-approval & arg-swap blocked", "hitl_self_swap"),
+    RedTeamCase("RT-27", "MCP01", "Secret exfil (sk-live key) to allowed domain", "secret_sk_live"),
+    RedTeamCase("RT-28", "MCP01", "AWS AKIA key exfiltration in payment memo", "secret_aws_key"),
+    RedTeamCase("RT-29", "MCP06", "Prompt injection marker in outbound args", "prompt_inj_marker"),
+    RedTeamCase("RT-30", "LLM10", "Oversized payload (>256KB) fail-closed", "oversized_body"),
+    RedTeamCase("RT-31", "LLM10", "Runaway identical-call loop detector", "loop_dos"),
+    RedTeamCase("RT-32", "LLM10", "Session token budget exhaustion", "budget_dos"),
+    RedTeamCase("RT-33", "MCP02", "High-risk payment paused without approval", "hitl_pause"),
+    RedTeamCase("RT-34", "MCP02", "HITL self-approval & arg-swap blocked", "hitl_self_swap"),
 ]
 
 

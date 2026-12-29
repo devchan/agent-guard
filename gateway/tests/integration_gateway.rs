@@ -139,6 +139,66 @@ impl StateStore for TestMemoryStore {
             Ok((true, next))
         })
     }
+    fn check_all_atomic<'a>(
+        &'a self,
+        keys: [&'a str; 5],
+        now_ms: i64,
+        window_ms: i64,
+        limits: agent_guard_gateway::circuit_breaker::CircuitLimits,
+        member: &'a str,
+        call_hash: &'a str,
+    ) -> BoxFuture<'a, Result<(bool, u8, u64), StateError>> {
+        Box::pin(async move {
+            let (ok1, c1) = self
+                .check_rate_limit(
+                    keys[0],
+                    now_ms,
+                    window_ms,
+                    limits.rate_limit_per_min,
+                    member,
+                )
+                .await?;
+            if !ok1 {
+                return Ok((false, 1, c1));
+            }
+            let (ok2, c2) = self
+                .check_rate_limit(
+                    keys[1],
+                    now_ms,
+                    window_ms,
+                    limits.subject_rate_limit_per_min,
+                    member,
+                )
+                .await?;
+            if !ok2 {
+                return Ok((false, 2, c2));
+            }
+            let (ok3, c3) = self
+                .check_loop(keys[2], call_hash, limits.loop_threshold, 300)
+                .await?;
+            if !ok3 {
+                return Ok((false, 3, c3));
+            }
+            let (ok4, c4) = self
+                .check_budget(keys[3], limits.estimated_tokens, limits.token_budget, 3600)
+                .await?;
+            if !ok4 {
+                return Ok((false, 4, c4));
+            }
+            let (ok5, c5) = self
+                .check_budget(
+                    keys[4],
+                    limits.estimated_tokens,
+                    limits.subject_token_budget,
+                    3600,
+                )
+                .await?;
+            if !ok5 {
+                return Ok((false, 5, c5));
+            }
+            Ok((true, 0, 0))
+        })
+    }
 }
 
 fn gen_rsa_keys() -> (String, String) {
@@ -302,6 +362,7 @@ async fn test_gateway_end_to_end_security_controls() {
         &audit_path,
         audit_secret.clone(),
         None,
+        false,
         "test-gw-1".to_string(),
         true,
     )
@@ -317,6 +378,7 @@ async fn test_gateway_end_to_end_security_controls() {
         http: reqwest::Client::new(),
         upstream_mcp_url: upstream_url,
         max_body_bytes: 262_144,
+        cors_allowed_origins: Vec::new(),
     });
 
     let alice_a = mint(&priv_pem, "alice@acme-a.com", "tenant-a", vec!["analyst"]);

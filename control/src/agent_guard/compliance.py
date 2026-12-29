@@ -117,10 +117,10 @@ def evaluate_compliance(
         ),
         ControlCheck(
             "OWASP MCP Top 10",
-            "MCP01 / MCP02 / MCP03 / MCP05 / MCP07",
-            "Prompt Injection, Auth, Rug-Pull, Command Injection, Tenant Isolation",
-            pin_ok and ast_ok and path_ok and hitl_ok and tenant_ok,
-            "All primary OWASP MCP Top 10 technical controls enforced",
+            "MCP01 / MCP02 / MCP03 / MCP05 / MCP06 / MCP07 / MCP08",
+            "Secrets, RBAC/HITL, Tool Poisoning, Injection, Prompt Exfil, Auth, Audit",
+            pin_ok and ast_ok and path_ok and hitl_ok and tenant_ok and log_ok,
+            "All primary OWASP MCP Top 10:2025 technical controls enforced",
         ),
     ]
 

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use agent_guard_gateway::audit::AuditLogger;
 use agent_guard_gateway::auth::JwksVerifier;
@@ -47,9 +48,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &cfg.audit_log_path,
         cfg.audit_hmac_secret.clone(),
         cfg.otlp_http_endpoint.clone(),
+        cfg.otlp_stdout,
         cfg.instance_id.clone(),
         cfg.audit_fail_closed,
     )?;
+
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(64)
+        .build()?;
 
     let state = AppState {
         verifier,
@@ -58,9 +66,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         circuit_breaker,
         hitl,
         audit,
-        http: reqwest::Client::new(),
+        http,
         upstream_mcp_url: cfg.upstream_mcp_url.clone(),
         max_body_bytes,
+        cors_allowed_origins: cfg.cors_allowed_origins.clone(),
     };
 
     let app = build_router(state);

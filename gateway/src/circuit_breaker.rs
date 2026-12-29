@@ -97,6 +97,15 @@ pub trait StateStore: Send + Sync {
         budget: u64,
         ttl_secs: u64,
     ) -> BoxFuture<'a, Result<(bool, u64), StateError>>;
+    fn check_all_atomic<'a>(
+        &'a self,
+        keys: [&'a str; 5],
+        now_ms: i64,
+        window_ms: i64,
+        limits: CircuitLimits,
+        member: &'a str,
+        call_hash: &'a str,
+    ) -> BoxFuture<'a, Result<(bool, u8, u64), StateError>>;
 }
 
 #[derive(Clone)]
@@ -114,6 +123,69 @@ impl RedisStateStore {
         Ok(Self { conn })
     }
 }
+
+const CHECK_ALL_LUA: &str = r#"
+local rl_key = KEYS[1]
+local sub_rl_key = KEYS[2]
+local loop_key = KEYS[3]
+local budget_key = KEYS[4]
+local sub_budget_key = KEYS[5]
+
+local now_ms = tonumber(ARGV[1])
+local window_ms = tonumber(ARGV[2])
+local rl_limit = tonumber(ARGV[3])
+local sub_rl_limit = tonumber(ARGV[4])
+local member = ARGV[5]
+local call_hash = ARGV[6]
+local loop_threshold = tonumber(ARGV[7])
+local cost = tonumber(ARGV[8])
+local budget = tonumber(ARGV[9])
+local sub_budget = tonumber(ARGV[10])
+
+local rl_ttl = math.ceil(window_ms / 1000) + 5
+redis.call('ZREMRANGEBYSCORE', rl_key, '-inf', now_ms - window_ms)
+local rl_count = redis.call('ZCARD', rl_key)
+if rl_count >= rl_limit then
+  return {0, 1, rl_count}
+end
+
+redis.call('ZREMRANGEBYSCORE', sub_rl_key, '-inf', now_ms - window_ms)
+local sub_rl_count = redis.call('ZCARD', sub_rl_key)
+if sub_rl_count >= sub_rl_limit then
+  return {0, 2, sub_rl_count}
+end
+
+local prev_hash = redis.call('HGET', loop_key, 'hash')
+local loop_count = 1
+if prev_hash == call_hash then
+  loop_count = tonumber(redis.call('HGET', loop_key, 'count') or '0') + 1
+end
+redis.call('HSET', loop_key, 'hash', call_hash, 'count', loop_count)
+redis.call('EXPIRE', loop_key, 300)
+if loop_count >= loop_threshold then
+  return {0, 3, loop_count}
+end
+
+local cur_budget = tonumber(redis.call('GET', budget_key) or '0')
+if (cur_budget + cost) > budget then
+  return {0, 4, cur_budget}
+end
+
+local cur_sub_budget = tonumber(redis.call('GET', sub_budget_key) or '0')
+if (cur_sub_budget + cost) > sub_budget then
+  return {0, 5, cur_sub_budget}
+end
+
+redis.call('ZADD', rl_key, now_ms, member)
+redis.call('EXPIRE', rl_key, rl_ttl)
+redis.call('ZADD', sub_rl_key, now_ms, member)
+redis.call('EXPIRE', sub_rl_key, rl_ttl)
+redis.call('INCRBY', budget_key, cost)
+redis.call('EXPIRE', budget_key, 3600)
+redis.call('INCRBY', sub_budget_key, cost)
+redis.call('EXPIRE', sub_budget_key, 3600)
+return {1, 0, 0}
+"#;
 
 const CAS_LUA: &str = r#"
 local key = KEYS[1]
@@ -327,6 +399,45 @@ impl StateStore for RedisStateStore {
             ))
         })
     }
+
+    fn check_all_atomic<'a>(
+        &'a self,
+        keys: [&'a str; 5],
+        now_ms: i64,
+        window_ms: i64,
+        limits: CircuitLimits,
+        member: &'a str,
+        call_hash: &'a str,
+    ) -> BoxFuture<'a, Result<(bool, u8, u64), StateError>> {
+        Box::pin(async move {
+            let mut c = self.conn.clone();
+            let script = Script::new(CHECK_ALL_LUA);
+            let res: Vec<i64> = script
+                .key(keys[0])
+                .key(keys[1])
+                .key(keys[2])
+                .key(keys[3])
+                .key(keys[4])
+                .arg(now_ms)
+                .arg(window_ms)
+                .arg(limits.rate_limit_per_min as i64)
+                .arg(limits.subject_rate_limit_per_min as i64)
+                .arg(member)
+                .arg(call_hash)
+                .arg(limits.loop_threshold as i64)
+                .arg(limits.estimated_tokens as i64)
+                .arg(limits.token_budget as i64)
+                .arg(limits.subject_token_budget as i64)
+                .invoke_async(&mut c)
+                .await
+                .map_err(|e| StateError::StoreUnavailable(e.to_string()))?;
+            Ok((
+                res.first().copied().unwrap_or(0) == 1,
+                res.get(1).copied().unwrap_or(0) as u8,
+                res.get(2).copied().unwrap_or(0) as u64,
+            ))
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -395,89 +506,61 @@ impl CircuitBreaker {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let member = format!("{now_ms}:{}", uuid::Uuid::new_v4());
         let rl_key = format!("ag:{tenant_id}:rl:{session_id}");
-        let (rl_ok, rl_count) = self
-            .store
-            .check_rate_limit(&rl_key, now_ms, 60_000, limits.rate_limit_per_min, &member)
-            .await?;
-        if !rl_ok {
-            return Err(StateError::RateLimitExceeded {
-                session_id: session_id.to_string(),
-                count: rl_count,
-                limit: limits.rate_limit_per_min,
-            });
-        }
-
-        // Subject-scoped sliding-window rate limit prevents rotating Mcp-Session-Id
         let sub_rl_key = format!("ag:{tenant_id}:sub_rl:{sub}");
-        let (sub_rl_ok, sub_rl_count) = self
-            .store
-            .check_rate_limit(
-                &sub_rl_key,
-                now_ms,
-                60_000,
-                limits.subject_rate_limit_per_min,
-                &member,
-            )
-            .await?;
-        if !sub_rl_ok {
-            return Err(StateError::RateLimitExceeded {
-                session_id: format!("subject:{sub}"),
-                count: sub_rl_count,
-                limit: limits.subject_rate_limit_per_min,
-            });
-        }
-
         let call_sig = format!("{tool_name}:{}", canonical_json(args));
         let call_hash = sha256_hex(call_sig.as_bytes());
         let loop_key = format!("ag:{tenant_id}:loop:{session_id}");
-        let (loop_ok, consecutive) = self
-            .store
-            .check_loop(&loop_key, &call_hash, limits.loop_threshold, 300)
-            .await?;
-        if !loop_ok {
-            return Err(StateError::LoopDetected {
-                tool: tool_name.to_string(),
-                consecutive,
-                threshold: limits.loop_threshold,
-            });
-        }
-
         let budget_key = format!("ag:{tenant_id}:budget:{session_id}");
-        let (budget_ok, used) = self
+        let sub_budget_key = format!("ag:{tenant_id}:sub_budget:{sub}");
+
+        let (ok, code, val) = self
             .store
-            .check_budget(
-                &budget_key,
-                limits.estimated_tokens,
-                limits.token_budget,
-                3600,
+            .check_all_atomic(
+                [
+                    &rl_key,
+                    &sub_rl_key,
+                    &loop_key,
+                    &budget_key,
+                    &sub_budget_key,
+                ],
+                now_ms,
+                60_000,
+                limits,
+                &member,
+                &call_hash,
             )
             .await?;
-        if !budget_ok {
-            return Err(StateError::BudgetExceeded {
-                used,
+
+        if ok {
+            return Ok(());
+        }
+
+        match code {
+            1 => Err(StateError::RateLimitExceeded {
+                session_id: session_id.to_string(),
+                count: val,
+                limit: limits.rate_limit_per_min,
+            }),
+            2 => Err(StateError::RateLimitExceeded {
+                session_id: format!("subject:{sub}"),
+                count: val,
+                limit: limits.subject_rate_limit_per_min,
+            }),
+            3 => Err(StateError::LoopDetected {
+                tool: tool_name.to_string(),
+                consecutive: val,
+                threshold: limits.loop_threshold,
+            }),
+            4 => Err(StateError::BudgetExceeded {
+                used: val,
                 requested: limits.estimated_tokens,
                 budget: limits.token_budget,
-            });
-        }
-
-        let sub_budget_key = format!("ag:{tenant_id}:sub_budget:{sub}");
-        let (sub_budget_ok, sub_used) = self
-            .store
-            .check_budget(
-                &sub_budget_key,
-                limits.estimated_tokens,
-                limits.subject_token_budget,
-                3600,
-            )
-            .await?;
-        if !sub_budget_ok {
-            return Err(StateError::BudgetExceeded {
-                used: sub_used,
+            }),
+            _ => Err(StateError::BudgetExceeded {
+                used: val,
                 requested: limits.estimated_tokens,
                 budget: limits.subject_token_budget,
-            });
+            }),
         }
-
-        Ok(())
     }
 }
