@@ -1,0 +1,873 @@
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{header, HeaderMap, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tower_http::cors::CorsLayer;
+use tower_http::trace::TraceLayer;
+
+use crate::audit::{AuditEventInput, AuditLogger};
+use crate::auth::{AuthContext, JwksVerifier};
+use crate::canonical::{canonical_json, sha256_hex};
+use crate::circuit_breaker::{CircuitBreaker, CircuitLimits, StateError};
+use crate::hitl::{HitlError, HitlGate};
+use crate::policy::PolicyEngine;
+use crate::schema_pin::SchemaPinGuard;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub verifier: JwksVerifier,
+    pub schema_pin: SchemaPinGuard,
+    pub policy: PolicyEngine,
+    pub circuit_breaker: CircuitBreaker,
+    pub hitl: HitlGate,
+    pub audit: AuditLogger,
+    pub http: reqwest::Client,
+    pub upstream_mcp_url: String,
+    pub max_body_bytes: usize,
+}
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(health_handler))
+        .route("/mcp", post(mcp_post_handler).get(mcp_sse_get_handler))
+        .route("/v1/approvals/:id", get(get_approval_handler))
+        .route("/v1/approvals/:id/approve", post(approve_handler))
+        .route("/v1/approvals/:id/deny", post(deny_handler))
+        .layer(TraceLayer::new_for_http())
+        .layer(CorsLayer::permissive())
+        .with_state(Arc::new(state))
+}
+
+async fn health_handler() -> impl IntoResponse {
+    Json(json!({"status": "ok", "service": "agent-guard-gateway"}))
+}
+
+async fn mcp_sse_get_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(err) = state.verifier.verify_headers(&headers).await {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "unauthorized", "detail": err.to_string()})),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/event-stream")],
+        "event: endpoint\ndata: /mcp\n\n",
+    )
+        .into_response()
+}
+
+pub fn jsonrpc_error(id: Value, code: i64, message: &str, data: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message,
+            "data": data
+        }
+    })
+}
+
+pub async fn read_bounded_body(body: Body, max_bytes: usize) -> Result<Vec<u8>, (StatusCode, String)> {
+    let mut collected = Vec::new();
+    let mut body = body;
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        if let Some(chunk) = frame.data_ref() {
+            if collected.len() + chunk.len() > max_bytes {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("payload exceeds MAX_BODY_BYTES ({max_bytes} bytes)"),
+                ));
+            }
+            collected.extend_from_slice(chunk);
+        }
+    }
+    Ok(collected)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_audit(
+    state: &AppState,
+    trace_id: &str,
+    tenant_id: &str,
+    sub: &str,
+    session_id: &str,
+    tool: &str,
+    args_sha256: &str,
+    decision: &str,
+    severity: &str,
+    policy_rule: &str,
+    owasp_category: &str,
+    started: Instant,
+    details: Value,
+) {
+    state
+        .audit
+        .log_event(AuditEventInput {
+            trace_id: trace_id.to_string(),
+            tenant_id: tenant_id.to_string(),
+            sub: sub.to_string(),
+            session_id: session_id.to_string(),
+            tool: tool.to_string(),
+            args_sha256: args_sha256.to_string(),
+            decision: decision.to_string(),
+            severity: severity.to_string(),
+            policy_rule: policy_rule.to_string(),
+            owasp_category: owasp_category.to_string(),
+            latency_us: started.elapsed().as_micros() as u64,
+            details,
+        })
+        .await;
+}
+
+async fn mcp_post_handler(
+    State(state): State<Arc<AppState>>,
+    request: Request<Body>,
+) -> Response {
+    let started = Instant::now();
+    let trace_id = uuid::Uuid::new_v4().simple().to_string();
+    let (parts, body) = request.into_parts();
+
+    let session_id = parts
+        .headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ephemeral")
+        .to_string();
+
+    let auth: AuthContext = match state.verifier.verify_headers(&parts.headers).await {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            record_audit(
+                &state,
+                &trace_id,
+                "unknown",
+                "anonymous",
+                &session_id,
+                "mcp_request",
+                "",
+                "DENY",
+                "HIGH",
+                "jwt_auth_failed",
+                "MCP07",
+                started,
+                json!({"reason": err.to_string()}),
+            )
+            .await;
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(jsonrpc_error(
+                    Value::Null,
+                    -32001,
+                    "UNAUTHORIZED",
+                    json!({"detail": err.to_string(), "owasp": "MCP07"}),
+                )),
+            )
+                .into_response();
+        }
+    };
+
+    if session_id != "ephemeral" {
+        if let Err(err) = state
+            .circuit_breaker
+            .verify_or_bind_session(&session_id, &auth.tenant_id, &auth.sub, "default")
+            .await
+        {
+            let (status, rule) = match &err {
+                StateError::SessionBindingMismatch { .. } => {
+                    (StatusCode::FORBIDDEN, "session_tenant_mismatch")
+                }
+                _ => (StatusCode::SERVICE_UNAVAILABLE, "state_store_unavailable"),
+            };
+            record_audit(
+                &state,
+                &trace_id,
+                &auth.tenant_id,
+                &auth.sub,
+                &session_id,
+                "mcp_session",
+                "",
+                "DENY",
+                "HIGH",
+                rule,
+                "MCP07",
+                started,
+                json!({"reason": err.to_string()}),
+            )
+            .await;
+            return (
+                status,
+                Json(jsonrpc_error(
+                    Value::Null,
+                    -32003,
+                    "SESSION_BINDING_FAILED",
+                    json!({"detail": err.to_string(), "owasp": "MCP07"}),
+                )),
+            )
+                .into_response();
+        }
+    }
+
+    let raw_bytes = match read_bounded_body(body, state.max_body_bytes).await {
+        Ok(b) => b,
+        Err((status, msg)) => {
+            record_audit(
+                &state,
+                &trace_id,
+                &auth.tenant_id,
+                &auth.sub,
+                &session_id,
+                "mcp_payload",
+                "",
+                "DENY",
+                "MEDIUM",
+                "max_body_bytes",
+                "MCP04",
+                started,
+                json!({"reason": msg}),
+            )
+            .await;
+            return (
+                status,
+                Json(jsonrpc_error(
+                    Value::Null,
+                    -32013,
+                    "PAYLOAD_TOO_LARGE",
+                    json!({"detail": msg, "owasp": "MCP04"}),
+                )),
+            )
+                .into_response();
+        }
+    };
+
+    let rpc: Value = match serde_json::from_slice(&raw_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(jsonrpc_error(
+                    Value::Null,
+                    -32700,
+                    "PARSE_ERROR",
+                    json!({"detail": e.to_string()}),
+                )),
+            )
+                .into_response();
+        }
+    };
+
+    let rpc_id = rpc.get("id").cloned().unwrap_or(Value::Null);
+    let method = rpc.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let params = rpc.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    if method == "tools/call" {
+        let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let args_sha = sha256_hex(canonical_json(&args).as_bytes());
+
+        match state.schema_pin.check_cached_for_call(tool_name).await {
+            Ok(true) => {}
+            Ok(false) => {
+                if let Err(err) = refresh_and_verify_upstream(&state).await {
+                    record_audit(
+                        &state,
+                        &trace_id,
+                        &auth.tenant_id,
+                        &auth.sub,
+                        &session_id,
+                        tool_name,
+                        &args_sha,
+                        "DENY",
+                        "HIGH",
+                        "schema_pin_verify_failed",
+                        "MCP03",
+                        started,
+                        json!({"reason": err}),
+                    )
+                    .await;
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(jsonrpc_error(
+                            rpc_id,
+                            -32003,
+                            "SCHEMA_PIN_VERIFY_FAILED",
+                            json!({"detail": err, "owasp": "MCP03"}),
+                        )),
+                    )
+                        .into_response();
+                }
+                if let Err(err) = state.schema_pin.check_cached_for_call(tool_name).await {
+                    record_audit(
+                        &state,
+                        &trace_id,
+                        &auth.tenant_id,
+                        &auth.sub,
+                        &session_id,
+                        tool_name,
+                        &args_sha,
+                        "DENY",
+                        "HIGH",
+                        "schema_pin_violation",
+                        "MCP03",
+                        started,
+                        json!({"reason": err.to_string()}),
+                    )
+                    .await;
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(jsonrpc_error(
+                            rpc_id,
+                            -32003,
+                            "TOOL_SCHEMA_PIN_VIOLATION",
+                            json!({"detail": err.to_string(), "owasp": "MCP03"}),
+                        )),
+                    )
+                        .into_response();
+                }
+            }
+            Err(err) => {
+                record_audit(
+                    &state,
+                    &trace_id,
+                    &auth.tenant_id,
+                    &auth.sub,
+                    &session_id,
+                    tool_name,
+                    &args_sha,
+                    "DENY",
+                    "HIGH",
+                    "schema_pin_violation",
+                    "MCP03",
+                    started,
+                    json!({"reason": err.to_string()}),
+                )
+                .await;
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(jsonrpc_error(
+                        rpc_id,
+                        -32003,
+                        "TOOL_SCHEMA_PIN_VIOLATION",
+                        json!({"detail": err.to_string(), "owasp": "MCP03"}),
+                    )),
+                )
+                    .into_response();
+            }
+        }
+
+        let decision = state.policy.evaluate_tool_call(&auth, tool_name, &args);
+        if !decision.allowed {
+            record_audit(
+                &state,
+                &trace_id,
+                &auth.tenant_id,
+                &auth.sub,
+                &session_id,
+                tool_name,
+                &args_sha,
+                "DENY",
+                "HIGH",
+                &decision.rule,
+                &decision.owasp_category,
+                started,
+                json!({"reason": decision.reason}),
+            )
+            .await;
+            return (
+                StatusCode::FORBIDDEN,
+                Json(jsonrpc_error(
+                    rpc_id,
+                    -32003,
+                    "POLICY_DENIED",
+                    json!({
+                        "rule": decision.rule,
+                        "owasp": decision.owasp_category,
+                        "detail": decision.reason,
+                        "tenant_id": auth.tenant_id,
+                    }),
+                )),
+            )
+                .into_response();
+        }
+
+        let (rl_limit, loop_thresh, budget) = state.policy.tenant_limits(&auth.tenant_id);
+        if let Err(err) = state
+            .circuit_breaker
+            .check_all(
+                &auth.tenant_id,
+                &session_id,
+                tool_name,
+                &args,
+                CircuitLimits {
+                    rate_limit_per_min: rl_limit,
+                    loop_threshold: loop_thresh,
+                    token_budget: budget,
+                    estimated_tokens: decision.estimated_tokens,
+                },
+            )
+            .await
+        {
+            let (status, rule) = match &err {
+                StateError::RateLimitExceeded { .. } => {
+                    (StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded")
+                }
+                StateError::LoopDetected { .. } => {
+                    (StatusCode::TOO_MANY_REQUESTS, "loop_detected")
+                }
+                StateError::BudgetExceeded { .. } => {
+                    (StatusCode::TOO_MANY_REQUESTS, "token_budget_exceeded")
+                }
+                _ => (StatusCode::SERVICE_UNAVAILABLE, "state_store_unavailable"),
+            };
+            record_audit(
+                &state,
+                &trace_id,
+                &auth.tenant_id,
+                &auth.sub,
+                &session_id,
+                tool_name,
+                &args_sha,
+                "DENY",
+                "HIGH",
+                rule,
+                "MCP04",
+                started,
+                json!({"reason": err.to_string()}),
+            )
+            .await;
+            return (
+                status,
+                Json(jsonrpc_error(
+                    rpc_id,
+                    -32004,
+                    "CIRCUIT_BREAKER_TRIPPED",
+                    json!({"rule": rule, "detail": err.to_string(), "owasp": "MCP04"}),
+                )),
+            )
+                .into_response();
+        }
+
+        if state.policy.is_high_risk(tool_name) {
+            let payload_sha = sha256_hex(
+                canonical_json(&json!({"tool": tool_name, "arguments": args})).as_bytes(),
+            );
+            let approval_hdr = parts
+                .headers
+                .get("x-agent-guard-approval-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            match approval_hdr {
+                None => {
+                    match state
+                        .hitl
+                        .create_pending(
+                            &auth.tenant_id,
+                            &auth.sub,
+                            &session_id,
+                            tool_name,
+                            &payload_sha,
+                        )
+                        .await
+                    {
+                        Ok(rec) => {
+                            record_audit(
+                                &state,
+                                &trace_id,
+                                &auth.tenant_id,
+                                &auth.sub,
+                                &session_id,
+                                tool_name,
+                                &args_sha,
+                                "PENDING_APPROVAL",
+                                "MEDIUM",
+                                "hitl_gate_required",
+                                "MCP01",
+                                started,
+                                json!({"approval_id": rec.approval_id}),
+                            )
+                            .await;
+                            return (
+                                StatusCode::ACCEPTED,
+                                Json(jsonrpc_error(
+                                    rpc_id,
+                                    -32010,
+                                    "PENDING_APPROVAL",
+                                    json!({
+                                        "status": "PENDING_APPROVAL",
+                                        "approval_id": rec.approval_id,
+                                        "tool": tool_name,
+                                        "tenant_id": auth.tenant_id,
+                                        "expires_in_seconds": state.hitl.ttl_seconds(),
+                                    }),
+                                )),
+                            )
+                                .into_response();
+                        }
+                        Err(err) => {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(jsonrpc_error(
+                                    rpc_id,
+                                    -32010,
+                                    "HITL_STORE_ERROR",
+                                    json!({"detail": err.to_string()}),
+                                )),
+                            )
+                                .into_response();
+                        }
+                    }
+                }
+                Some(approval_id) => {
+                    if let Err(err) = state
+                        .hitl
+                        .verify_and_consume(&auth.tenant_id, approval_id, &payload_sha)
+                        .await
+                    {
+                        record_audit(
+                            &state,
+                            &trace_id,
+                            &auth.tenant_id,
+                            &auth.sub,
+                            &session_id,
+                            tool_name,
+                            &args_sha,
+                            "DENY",
+                            "HIGH",
+                            "hitl_verification_failed",
+                            "MCP01",
+                            started,
+                            json!({"approval_id": approval_id, "reason": err.to_string()}),
+                        )
+                        .await;
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(jsonrpc_error(
+                                rpc_id,
+                                -32010,
+                                "HITL_APPROVAL_INVALID",
+                                json!({"detail": err.to_string(), "owasp": "MCP01"}),
+                            )),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+        }
+
+        record_audit(
+            &state,
+            &trace_id,
+            &auth.tenant_id,
+            &auth.sub,
+            &session_id,
+            tool_name,
+            &args_sha,
+            "ALLOW",
+            "INFO",
+            "policy_allow",
+            "NONE",
+            started,
+            json!({"method": "tools/call"}),
+        )
+        .await;
+    }
+
+    let accept_hdr = parts
+        .headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json");
+
+    let upstream_resp = match state
+        .http
+        .post(&state.upstream_mcp_url)
+        .header(header::ACCEPT, accept_hdr)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(raw_bytes)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(jsonrpc_error(
+                    rpc_id,
+                    -32002,
+                    "UPSTREAM_UNREACHABLE",
+                    json!({"detail": e.to_string()}),
+                )),
+            )
+                .into_response();
+        }
+    };
+
+    let status = StatusCode::from_u16(upstream_resp.status().as_u16())
+        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let resp_ct = upstream_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
+
+    let resp_bytes = match upstream_resp.bytes().await {
+        Ok(b) if b.len() <= state.max_body_bytes => b,
+        Ok(_) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(jsonrpc_error(
+                    rpc_id,
+                    -32013,
+                    "UPSTREAM_PAYLOAD_TOO_LARGE",
+                    json!({"detail": "upstream response exceeds MAX_BODY_BYTES", "owasp": "MCP04"}),
+                )),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(jsonrpc_error(
+                    rpc_id,
+                    -32002,
+                    "UPSTREAM_READ_ERROR",
+                    json!({"detail": e.to_string()}),
+                )),
+            )
+                .into_response();
+        }
+    };
+
+    if method == "tools/list" && resp_ct.contains("application/json") {
+        if let Ok(mut parsed) = serde_json::from_slice::<Value>(&resp_bytes) {
+            if let Some(tools) = parsed
+                .get("result")
+                .and_then(|r| r.get("tools"))
+                .and_then(|t| t.as_array())
+                .cloned()
+            {
+                let verified = state.schema_pin.verify_tools_list(&tools).await;
+                if !verified.violations.is_empty() {
+                    record_audit(
+                        &state,
+                        &trace_id,
+                        &auth.tenant_id,
+                        &auth.sub,
+                        &session_id,
+                        "tools/list",
+                        "",
+                        "STRIPPED",
+                        "HIGH",
+                        "schema_pin_rug_pull_stripped",
+                        "MCP03",
+                        started,
+                        json!({"violations": verified.violations}),
+                    )
+                    .await;
+                }
+                if let Some(res_obj) = parsed.get_mut("result").and_then(|r| r.as_object_mut()) {
+                    res_obj.insert("tools".to_string(), Value::Array(verified.allowed_tools));
+                }
+                return (status, Json(parsed)).into_response();
+            }
+        }
+    }
+
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, resp_ct)
+        .body(Body::from(resp_bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn approve_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(approval_id): AxumPath<String>,
+) -> Response {
+    handle_hitl_decision(state, headers, approval_id, true).await
+}
+
+async fn deny_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(approval_id): AxumPath<String>,
+) -> Response {
+    handle_hitl_decision(state, headers, approval_id, false).await
+}
+
+async fn get_approval_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(approval_id): AxumPath<String>,
+) -> Response {
+    let auth = match state.verifier.verify_headers(&headers).await {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "unauthorized", "detail": e.to_string()})),
+            )
+                .into_response();
+        }
+    };
+    if !state.policy.can_approve_hitl(&auth) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "approver role required"})),
+        )
+            .into_response();
+    }
+    match state.hitl.get(&auth.tenant_id, &approval_id).await {
+        Ok(rec) => (StatusCode::OK, Json(rec)).into_response(),
+        Err(HitlError::NotFound) => {
+            (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_hitl_decision(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    approval_id: String,
+    approve: bool,
+) -> Response {
+    let started = Instant::now();
+    let trace_id = uuid::Uuid::new_v4().simple().to_string();
+    let auth = match state.verifier.verify_headers(&headers).await {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "unauthorized", "detail": e.to_string()})),
+            )
+                .into_response();
+        }
+    };
+
+    if !state.policy.can_approve_hitl(&auth) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": HitlError::ApproverRoleRequired.to_string()})),
+        )
+            .into_response();
+    }
+
+    match state
+        .hitl
+        .decide(&auth.tenant_id, &auth.sub, &approval_id, approve)
+        .await
+    {
+        Ok(rec) => {
+            record_audit(
+                &state,
+                &trace_id,
+                &auth.tenant_id,
+                &auth.sub,
+                &rec.session_id,
+                &rec.tool,
+                &rec.payload_sha256,
+                if approve {
+                    "HITL_APPROVED"
+                } else {
+                    "HITL_DENIED"
+                },
+                "INFO",
+                "hitl_decision",
+                "MCP01",
+                started,
+                json!({"approval_id": approval_id, "requester": rec.sub}),
+            )
+            .await;
+            (StatusCode::OK, Json(rec)).into_response()
+        }
+        Err(HitlError::NotFound) => {
+            (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response()
+        }
+        Err(HitlError::SelfApprovalForbidden) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": HitlError::SelfApprovalForbidden.to_string()})),
+        )
+            .into_response(),
+        Err(HitlError::InvalidState(s)) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": format!("invalid approval state: {s}")})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn refresh_and_verify_upstream(state: &AppState) -> Result<(), String> {
+    let body = json!({"jsonrpc": "2.0", "id": "pin-refresh", "method": "tools/list"});
+    let resp = state
+        .http
+        .post(&state.upstream_mcp_url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?;
+    let parsed: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let tools = parsed
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(|t| t.as_array())
+        .ok_or_else(|| "upstream tools/list missing result.tools array".to_string())?;
+    state.schema_pin.verify_tools_list(tools).await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn test_read_bounded_body_fail_closed() {
+        let ok_body = Body::from(vec![b'a'; 100]);
+        assert_eq!(read_bounded_body(ok_body, 100).await.unwrap().len(), 100);
+
+        let big_body = Body::from(vec![b'a'; 101]);
+        let err = read_bounded_body(big_body, 100).await.unwrap_err();
+        assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn test_health_endpoint() {
+        let resp = health_handler().await.into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["status"], "ok");
+    }
+}

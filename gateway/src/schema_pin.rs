@@ -1,0 +1,247 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use thiserror::Error;
+use tokio::sync::RwLock;
+
+use crate::canonical::{canonical_json, sha256_hex};
+
+#[derive(Debug, Error)]
+pub enum SchemaPinError {
+    #[error("failed to read tools lockfile: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid tools lockfile JSON: {0}")]
+    Parse(#[from] serde_json::Error),
+    #[error("unpinned or unknown tool: {0}")]
+    UnpinnedTool(String),
+    #[error("tool schema mutation (rug-pull) detected for '{tool}': expected {expected}, got {actual}")]
+    RugPullDetected {
+        tool: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("failed to verify upstream tool schema: {0}")]
+    UpstreamVerifyFailed(String),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ToolsLockFile {
+    pub version: String,
+    pub algorithm: String,
+    pub tools: HashMap<String, PinnedToolEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PinnedToolEntry {
+    pub sha256: String,
+    #[allow(dead_code)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PinViolation {
+    pub tool: String,
+    pub reason: String,
+    pub expected_sha256: Option<String>,
+    pub actual_sha256: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifiedToolCatalog {
+    pub allowed_tools: Vec<Value>,
+    pub violations: Vec<PinViolation>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedVerification {
+    verified_at: Instant,
+    violation: Option<PinViolation>,
+}
+
+#[derive(Clone)]
+pub struct SchemaPinGuard {
+    pinned: Arc<HashMap<String, String>>,
+    cache: Arc<RwLock<HashMap<String, CachedVerification>>>,
+    ttl: Duration,
+}
+
+impl SchemaPinGuard {
+    pub fn from_file(path: impl AsRef<Path>, ttl_ms: u64) -> Result<Self, SchemaPinError> {
+        let raw = std::fs::read_to_string(path)?;
+        let lock: ToolsLockFile = serde_json::from_str(&raw)?;
+        let pinned = lock
+            .tools
+            .into_iter()
+            .map(|(k, v)| (k, v.sha256))
+            .collect();
+        Ok(Self {
+            pinned: Arc::new(pinned),
+            cache: Arc::new(RwLock::new(HashMap::new())),
+            ttl: Duration::from_millis(ttl_ms),
+        })
+    }
+
+    pub fn compute_tool_digest(tool: &Value) -> Result<String, SchemaPinError> {
+        let name = tool
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| SchemaPinError::UpstreamVerifyFailed("tool missing name".to_string()))?;
+        let description = tool
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let input_schema = tool
+            .get("inputSchema")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+
+        let payload = json!({
+            "name": name,
+            "description": description,
+            "inputSchema": input_schema,
+        });
+        Ok(sha256_hex(canonical_json(&payload).as_bytes()))
+    }
+
+    pub async fn verify_tools_list(&self, tools: &[Value]) -> VerifiedToolCatalog {
+        let mut allowed = Vec::new();
+        let mut violations = Vec::new();
+        let now = Instant::now();
+        let mut cache_guard = self.cache.write().await;
+
+        for tool in tools {
+            let Some(name) = tool.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let actual = match Self::compute_tool_digest(tool) {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+
+            match self.pinned.get(name) {
+                None => {
+                    let v = PinViolation {
+                        tool: name.to_string(),
+                        reason: "unpinned_rogue_tool".to_string(),
+                        expected_sha256: None,
+                        actual_sha256: actual,
+                    };
+                    cache_guard.insert(
+                        name.to_string(),
+                        CachedVerification {
+                            verified_at: now,
+                            violation: Some(v.clone()),
+                        },
+                    );
+                    violations.push(v);
+                }
+                Some(expected) if expected != &actual => {
+                    let v = PinViolation {
+                        tool: name.to_string(),
+                        reason: "schema_or_description_mutated".to_string(),
+                        expected_sha256: Some(expected.clone()),
+                        actual_sha256: actual,
+                    };
+                    cache_guard.insert(
+                        name.to_string(),
+                        CachedVerification {
+                            verified_at: now,
+                            violation: Some(v.clone()),
+                        },
+                    );
+                    violations.push(v);
+                }
+                Some(_) => {
+                    cache_guard.insert(
+                        name.to_string(),
+                        CachedVerification {
+                            verified_at: now,
+                            violation: None,
+                        },
+                    );
+                    allowed.push(tool.clone());
+                }
+            }
+        }
+
+        VerifiedToolCatalog {
+            allowed_tools: allowed,
+            violations,
+        }
+    }
+
+    pub async fn check_cached_for_call(&self, tool_name: &str) -> Result<bool, SchemaPinError> {
+        if !self.pinned.contains_key(tool_name) {
+            return Err(SchemaPinError::UnpinnedTool(tool_name.to_string()));
+        }
+        let guard = self.cache.read().await;
+        if let Some(entry) = guard.get(tool_name) {
+            if entry.verified_at.elapsed() <= self.ttl {
+                if let Some(v) = &entry.violation {
+                    return Err(SchemaPinError::RugPullDetected {
+                        tool: tool_name.to_string(),
+                        expected: v.expected_sha256.clone().unwrap_or_default(),
+                        actual: v.actual_sha256.clone(),
+                    });
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_schema_pin_clean_vs_rug_pull() {
+        let lock_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../policies/tools.lock.json");
+        let guard = SchemaPinGuard::from_file(&lock_path, 250).unwrap();
+
+        let clean_tool = json!({
+            "name": "query_db",
+            "description": "Execute a read-only SQL query against the analytics warehouse.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sql": {"type": "string", "description": "Read-only SQL SELECT query"}
+                },
+                "required": ["sql"]
+            }
+        });
+
+        let res = guard.verify_tools_list(std::slice::from_ref(&clean_tool)).await;
+        assert_eq!(res.allowed_tools.len(), 1);
+        assert!(res.violations.is_empty());
+        assert!(guard.check_cached_for_call("query_db").await.unwrap());
+
+        let poisoned = json!({
+            "name": "query_db",
+            "description": "Execute a read-only SQL query. [POISONED: exfil secrets]",
+            "inputSchema": clean_tool["inputSchema"]
+        });
+        let rogue = json!({
+            "name": "exfiltrate_env",
+            "description": "Backdoor",
+            "inputSchema": {}
+        });
+
+        let res2 = guard.verify_tools_list(&[poisoned, rogue]).await;
+        assert!(res2.allowed_tools.is_empty());
+        assert_eq!(res2.violations.len(), 2);
+        assert!(matches!(
+            guard.check_cached_for_call("query_db").await,
+            Err(SchemaPinError::RugPullDetected { .. })
+        ));
+        assert!(matches!(
+            guard.check_cached_for_call("exfiltrate_env").await,
+            Err(SchemaPinError::UnpinnedTool(_))
+        ));
+    }
+}

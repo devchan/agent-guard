@@ -1,0 +1,16 @@
+# Rust
+gateway/target/
+**/*.rs.bk
+
+# Python / uv
+control/.venv/
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Runtime / Logs / Env
+.env
+audit-data/
+*.jsonl
+reports/*.json

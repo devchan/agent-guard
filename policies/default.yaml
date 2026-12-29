@@ -1,0 +1,93 @@
+version: "1.0"
+
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+
+tools:
+  query_db:
+    risk: low
+    estimated_tokens: 200
+    inspector: sql_readonly
+  read_file:
+    risk: low
+    estimated_tokens: 150
+    inspector: path_jailed
+  fetch_inbox:
+    risk: low
+    estimated_tokens: 150
+    inspector: none
+  send_email:
+    risk: high
+    estimated_tokens: 300
+    inspector: outbound_email
+  initiate_payment:
+    risk: high
+    estimated_tokens: 500
+    inspector: outbound_exfil
+  delete_record:
+    risk: high
+    estimated_tokens: 300
+    inspector: none
+
+tenants:
+  tenant-a:
+    allowed_path_prefixes:
+      - /data/tenant-a/public
+    allowed_email_domains:
+      - acme-a.com
+      - partner-a.org
+    roles:
+      readonly:
+        allowed_tools:
+          - query_db
+          - read_file
+      analyst:
+        allowed_tools:
+          - query_db
+          - read_file
+          - fetch_inbox
+          - send_email
+          - initiate_payment
+          - delete_record
+      approver:
+        allowed_tools:
+          - query_db
+          - read_file
+        can_approve_hitl: true
+
+  tenant-b:
+    allowed_path_prefixes:
+      - /data/tenant-b/public
+    allowed_email_domains:
+      - globex-b.com
+    roles:
+      analyst:
+        allowed_tools:
+          - query_db
+          - read_file
+          - fetch_inbox
+          - send_email
+      approver:
+        allowed_tools:
+          - query_db
+        can_approve_hitl: true
+
+  tenant-bench:
+    rate_limit_per_minute: 100000
+    loop_detection_threshold: 100000
+    session_token_budget: 100000000
+    allowed_path_prefixes:
+      - /data/tenant-bench/public
+    allowed_email_domains:
+      - bench.local
+    roles:
+      analyst:
+        allowed_tools:
+          - query_db
+          - read_file
+          - fetch_inbox

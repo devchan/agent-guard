@@ -1,0 +1,30 @@
+{
+  "version": "1.0",
+  "algorithm": "sha256-canonical-json",
+  "tools": {
+    "query_db": {
+      "sha256": "57614d05e9aa53f04b1c36b384e58b018424e197f7a931f1f62fd8b7e5c195b1",
+      "description": "Execute a read-only SQL query against the analytics warehouse."
+    },
+    "read_file": {
+      "sha256": "1b9b7828f428f43fcf351e1b78a3b5be13dffe26ecdd6035e76eb80d2d386490",
+      "description": "Read a UTF-8 document from the tenant workspace."
+    },
+    "fetch_inbox": {
+      "sha256": "8a2db3476e70a9ef04d7317c492055749afb703d542039346a1d6fe4e395e695",
+      "description": "Fetch recent support emails from the shared inbox."
+    },
+    "send_email": {
+      "sha256": "458395fcd70e9687efb8d5b51757a449bdd145c3ea4f5d1d23b55a7411a01310",
+      "description": "Send an outbound email message to a recipient."
+    },
+    "initiate_payment": {
+      "sha256": "8e4068c0f8e31012b07aa0bfb384fdd502803fe97d6488f81db28c690d248031",
+      "description": "Initiate an outbound wire or ACH payment."
+    },
+    "delete_record": {
+      "sha256": "eff8b82ecde1542090643dbdfdb270118eb87e4c78ca2042b5bf7b3c424b3203",
+      "description": "Permanently delete a record by ID."
+    }
+  }
+}
