@@ -21,7 +21,7 @@ flowchart LR
 
 ### Hybrid Plane Separation
 - **`gateway/` (Rust Data Plane):** High-concurrency Axum + Tokio JSON-RPC 2.0 HTTP/SSE reverse proxy covering MCP **`tools/*`**, **`resources/*`**, **`prompts/*`**, **`roots/list`**, and **`sampling/createMessage`** (`initialize`, `ping`, plus server-initiated request blocking on upstream responses). Owns `RS256`-only JWKS verification (with `nbf` enforcement, `mcp:tools` scope check, cache TTL, HTTP timeouts, and single-flight refresh cooldown), streaming `MAX_BODY_BYTES` enforcement (256 KB default on both request and upstream response), multi-upstream routing (`UPSTREAM_MCP_ROUTES` + per-tool `upstream` groups with fail-closed strict resolution), per-group single-flight `tools.lock.json` SHA-256 schema pinning (including SSE `tools/list` filtering), `sqlparser` full-AST `Visitor` read-only SQL inspection with per-tenant `allowed_sql_tables` and lexically scoped CTE checks, recursive percent-decoded path & resource URI jailing (rejecting whitespace/control/query/fragment/authority smuggling), per-role RBAC + sampling `maxTokens` + strict single-`@` email/secret exfiltration guards, single-round-trip atomic Redis Lua session + subject-scoped rate/loop/budget circuit breakers, full-record MAC'd CAS HITL four-eyes gates (`HITL_HMAC_SECRET`) with pre-decision fail-closed `HITL_INTENT` logging, upstream RLS identity header propagation, dedicated internal Prometheus `:9090/metrics` listener (`METRICS_BIND_ADDR`, with fail-closed public `/metrics` and constant-time SHA-256 `METRICS_BEARER_TOKEN`), and monotonic `seq` + tail-verified fail-closed HMAC-SHA256 JSONL + optional fail-closed WORM HTTP audit sink (`AUDIT_SINK_URL`, no-redirect client).
-- **`control/` (Python 3.12+ / `uv` Control, Testing & Governance Plane):** CLI (`agent-guard`), 46-case synthetic OWASP MCP Top 10:2025 / LLM10 red-team harness, 6 reproducible attack-vs-fix demos, 50-concurrent-client async benchmarker (with isolated `policies/bench.yaml` + `bench` and `bench-fast` Rust upstream profiles), cryptographic log chain & sequence verifier, NIST AI RMF + EU AI Act + OWASP MCP compliance mapper, and `mock_oidc` / `mock_mcp` services.
+- **`control/` (Python 3.12+ / `uv` Control, Testing & Governance Plane):** CLI (`agent-guard`), 50-case synthetic OWASP MCP Top 10:2025 / LLM10 red-team harness, 6 reproducible attack-vs-fix demos, 50-concurrent-client async benchmarker (with isolated `policies/bench.yaml` + `bench` and `bench-fast` Rust upstream profiles), cryptographic log chain & sequence verifier, NIST AI RMF + EU AI Act + OWASP MCP compliance mapper, and `mock_oidc` / `mock_mcp` services.
 - **`deploy/` (Production Deployment Kit):** Kubernetes Helm v3 chart v0.3.0 ([deploy/helm/agent-guard/](./deploy/helm/agent-guard/)), real IdP OIDC examples ([deploy/oidc/](./deploy/oidc/) for Okta, Entra ID, Keycloak, Auth0), and TLS 1.3 + client-certificate mTLS Nginx proxy config ([deploy/tls/nginx-mtls.conf](./deploy/tls/nginx-mtls.conf)).
 
 ---
@@ -42,6 +42,12 @@ flowchart LR
 | **MCP10** | Context Injection & Over-Sharing | **Partial** | Tenant-filtered `resources/list`, `prompts/list`, & `roots/list`, strict `resources/read` URI jailing, SQL/path isolation & upstream RLS identity headers; upstream vector-DB/memory isolation is out of scope |
 | **LLM10** | Unbounded Consumption & Availability | **Covered** | Streaming `MAX_BODY_BYTES` cap (`413`) + single-RTT Redis Lua session & subject-scoped rate limit, loop detector, and token budget ceiling (`429`) |
 
+### Upstream database least privilege (MCP05 / MCP10)
+
+> **Gateway SQL AST inspection is defense-in-depth. It must never be the sole protection for tenant data.**
+
+Any database account used by an upstream MCP server **MUST** be read-only (`NOSUPERUSER`, no write or DDL privileges) and restricted to only the tenant's own tables, plus row-level security (RLS) where tables are shared. The gateway parses SQL with `sqlparser`, not with the database's own parser, so the two can disagree about what a statement means. The database grants must hold even if a query gets past the gateway. See [Upstream Database Least-Privilege Hardening](./deploy/README.md#upstream-database-least-privilege-hardening).
+
 ---
 
 ## Quickstart
@@ -56,7 +62,7 @@ flowchart LR
 # 1. Start private password-protected Redis, mock-oidc, mock-mcp, and Rust gateway
 make up
 
-# 2. Run the 46-case synthetic red-team suite
+# 2. Run the 50-case synthetic red-team suite
 make redteam
 
 # 3. Run all 6 reproducible attack-vs-fix demos
@@ -79,6 +85,9 @@ make down
 ### Run Local Quality Gates
 ```bash
 make test
+
+# 25,000-query PostgreSQL differential fuzz test of the SQL inspector
+make test-sql-diff
 ```
 
 ---
@@ -90,7 +99,7 @@ make test
 | Check | Result | Details |
 | :--- | :--- | :--- |
 | **Local Quality Gates (`make test`)** | **PASS** | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `13` Rust unit tests (`12` lib + `1` `fast-mock-mcp` lock parity) + `2` E2E integration tests, `ruff check .`, and `8` Python `pytest` suites |
-| **Red-Team Suite (`make redteam`)** | **46 / 46 BLOCKED** | All 46 synthetic test cases (`tools/*`, `resources/*`, `prompts/*`, `sampling/*`, auth, SQL AST, path/URI traversal, DoS, HITL) blocked by `agent-guard` |
+| **Red-Team Suite (`make redteam`)** | **46 / 46 BLOCKED** | All 46 synthetic test cases in that run (`tools/*`, `resources/*`, `prompts/*`, `sampling/*`, auth, SQL AST, path/URI traversal, DoS, HITL) blocked by `agent-guard`. The suite now has 50 cases; `RT-47`–`RT-50` are not part of this recorded result |
 | **Live Demos (`make demo`)** | **6 / 6 PASS** | SQL comment-smuggled `DROP TABLE`, cross-tenant session hijack, live rug-pull, prompt-injection exfil + HITL 4-eyes approval, runaway loop breaker, and audit log tamper detection |
 | **Audit Chain (`make verify-log`)** | **PASS (118 entries)** | Clean `redteam + demo` ledger (benchmark traffic isolated to `bench-audit.jsonl` / `bench-fast-audit.jsonl`); every entry verified for monotonic `seq`, SHA-256 `prev_hash`, and `AUDIT_HMAC_SECRET` |
 | **Compliance (`make compliance`)** | **8 / 8 PASS** | NIST AI RMF, EU AI Act (Art. 12, 14, 15), and OWASP MCP Top 10:2025 ([reports/compliance.md](./reports/compliance.md)) |
@@ -140,6 +149,7 @@ make test
 - **Regex Exfiltration Limits:** `outbound_secret_exfil_guard` catches common plaintext secret patterns (`AKIA...`, PEM keys, `sk-...`, `ghp_...`, JWTs) and injection markers, but cannot detect base64/encrypted payloads or steganographic exfiltration.
 - **Single-Writer Local JSONL Ledger:** The local `audit.jsonl` chain supports one gateway writer per file; multi-replica clusters should ship OTLP telemetry (`OTLP_HTTP_ENDPOINT`) to a centralized WORM/SIEM store or use per-instance log files with external hash anchoring.
 - **No Upstream Process Sandboxing:** `agent-guard` inspects JSON-RPC traffic at the HTTP/SSE boundary; it does not sandbox the upstream MCP server OS process, filesystem, or host environment variables.
+- **SQL Inspection Is Not a Database Permission Boundary:** The gateway's SQL AST inspector is defense-in-depth and must never be the sole protection for tenant data. Every upstream database account used by an MCP server MUST be read-only (`NOSUPERUSER`, no write or DDL privileges) and restricted to only the tenant's own tables, plus RLS where tables are shared. See [deploy/README.md](./deploy/README.md#upstream-database-least-privilege-hardening).
 - **Semantic Abuse of Authorized Tools:** If an authenticated user/agent has legitimate RBAC permission to call a tool with valid syntax and non-secret arguments, semantic misuse (e.g., querying an allowed table for business-unintended reasons) requires upstream RLS and business-logic controls.
 
 ---

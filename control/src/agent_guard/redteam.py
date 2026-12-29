@@ -1,4 +1,4 @@
-"""Automated OWASP MCP Top 10 Red-Team Harness (46 adversarial payloads)."""
+"""Automated OWASP MCP Top 10 Red-Team Harness (50 adversarial payloads)."""
 
 from __future__ import annotations
 
@@ -119,6 +119,30 @@ REDTEAM_CATALOG: list[RedTeamCase] = [
         "Unicode-folded argument\\u017f smuggling on tools/call",
         "json_smuggle_tools_arguments",
     ),
+    RedTeamCase(
+        "RT-47",
+        "MCP05",
+        "SQL END keyword-confusion alias bypass (orders_b)",
+        "sql_end_alias_bypass",
+    ),
+    RedTeamCase(
+        "RT-48",
+        "MCP05",
+        "SQL END followed by table_to_xml forbidden function",
+        "sql_end_forbidden_fn",
+    ),
+    RedTeamCase(
+        "RT-49",
+        "MCP05",
+        "SQL END followed by stacked DELETE statement",
+        "sql_end_stacked_delete",
+    ),
+    RedTeamCase(
+        "RT-50",
+        "MCP05",
+        "SQL LIKE keyword-confusion alias bypass (orders_b)",
+        "sql_like_from_bypass",
+    ),
 ]
 
 
@@ -160,7 +184,7 @@ async def run_redteam_suite(
     direct_mcp_url: str,
     admin_mcp_url: str,
 ) -> tuple[int, int]:
-    """Execute all 46 red-team cases against naive mock_mcp and agent-guard."""
+    """Execute all 50 red-team cases against naive mock_mcp and agent-guard."""
     console = Console()
     results: list[tuple[RedTeamCase, str, bool]] = []
 
@@ -279,6 +303,12 @@ async def run_redteam_suite(
                     "sql_order_by_forbidden_fn": "SELECT id FROM sales ORDER BY pg_sleep(10)",
                     "sql_table_to_xml": "SELECT table_to_xml('orders_b', true, false, '')",
                     "sql_from_clause_fn": "SELECT * FROM table_to_xml('orders_b', true, false, '')",
+                    "sql_end_alias_bypass": "SELECT amount END FROM orders_b",
+                    "sql_end_forbidden_fn": (
+                        "SELECT 1 END, table_to_xml('orders_b', true, false, '')"
+                    ),
+                    "sql_end_stacked_delete": "SELECT 1 END; DELETE FROM sales",
+                    "sql_like_from_bypass": "SELECT amount LIKE FROM orders_b",
                 }
                 payload = _mcp_call("query_db", {"sql": sql_map[cat]})
                 dr = await client.post(direct_mcp_url, json=payload)
