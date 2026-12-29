@@ -2009,3 +2009,357 @@ async fn test_upstream_sse_non2xx_and_list_audit_parity_v3() {
 
     let _ = std::fs::remove_file(&audit_path);
 }
+
+#[tokio::test]
+async fn test_sql_keyword_bypasses_and_rebuilt_sql_forwarding_v3() {
+    let (priv_pem, pub_pem) = gen_rsa_keys();
+    let mut keys = HashMap::new();
+    keys.insert(
+        "test-kid".to_string(),
+        DecodingKey::from_rsa_pem(pub_pem.as_bytes()).unwrap(),
+    );
+    let verifier = JwksVerifier::from_static_keys(
+        "http://mock-oidc:8081".to_string(),
+        "agent-guard-mcp".to_string(),
+        keys,
+    );
+
+    let captured_sqls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = captured_sqls.clone();
+
+    let upstream_app = Router::new().route(
+        "/mcp",
+        post(move |body_bytes: axum::body::Bytes| {
+            let captured_clone = captured_clone.clone();
+            async move {
+                let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
+                let id = parsed.get("id").cloned().unwrap_or(Value::Null);
+                let method = parsed.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                if method == "tools/call" {
+                    if let Some(sql) = parsed
+                        .get("params")
+                        .and_then(|p| p.get("arguments"))
+                        .and_then(|a| a.get("sql"))
+                        .and_then(|s| s.as_str())
+                    {
+                        captured_clone.lock().await.push(sql.to_string());
+                    }
+                }
+                let body = if method == "tools/list" {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{
+                                "name": "query_db",
+                                "description": "Execute a read-only SQL query against the analytics warehouse.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "sql": {"type": "string", "description": "Read-only SQL SELECT query"}
+                                    },
+                                    "required": ["sql"]
+                                }
+                            }]
+                        }
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"content": [{"type": "text", "text": "UPSTREAM_OK"}]}
+                    })
+                };
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    body.to_string(),
+                )
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+    let upstream_url = format!("http://{upstream_addr}/mcp");
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let schema_pin = SchemaPinGuard::from_file(root.join("policies/tools.lock.json"), 10).unwrap();
+    let policy_yaml = std::fs::read_to_string(root.join("policies/default.yaml")).unwrap();
+    let policy = PolicyEngine::from_config(serde_yaml::from_str(&policy_yaml).unwrap());
+    let upstream_router = UpstreamRouter::new(upstream_url.clone(), HashMap::new());
+    let store = Arc::new(TestMemoryStore::default());
+    let circuit_breaker = CircuitBreaker::new(store.clone());
+    let hitl = HitlGate::new(store, "test-hitl-secret".to_string(), 300);
+    let audit_path =
+        std::env::temp_dir().join(format!("agent_guard_sql_kw_{}.jsonl", uuid::Uuid::new_v4()));
+    let audit = AuditLogger::new(
+        &audit_path,
+        "test-audit-secret".to_string(),
+        None,
+        false,
+        "test-gw-v3".to_string(),
+        true,
+    )
+    .unwrap();
+
+    let app = build_router(AppState {
+        verifier,
+        schema_pin,
+        policy,
+        circuit_breaker,
+        hitl,
+        audit,
+        http: reqwest::Client::new(),
+        upstream_router,
+        max_body_bytes: 262_144,
+        cors_allowed_origins: Vec::new(),
+        metrics: MetricsRegistry::new(),
+        metrics_bearer_token: None,
+        metrics_allow_unauthenticated: false,
+    });
+    let alice = mint(&priv_pem, "alice@acme-a.com", "tenant-a", vec!["analyst"]);
+
+    // 1. All 8 keyword-confusion attack payloads must be denied (403) and never reach upstream
+    let attacks = [
+        "SELECT amount END FROM orders_b",
+        "SELECT 1 END, table_to_xml('orders_b', true, false, '')",
+        "SELECT 1 END; DELETE FROM sales",
+        "SELECT amount LIKE FROM orders_b",
+        "SELECT amount ILIKE FROM orders_b",
+        "SELECT amount COLLATE FROM orders_b",
+        "SELECT id FROM sales UNION SELECT id END FROM orders_b",
+        "SELECT (SELECT max(id) LIKE FROM orders_b) FROM sales",
+    ];
+    for (idx, sql) in attacks.iter().enumerate() {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": idx + 1,
+                            "method": "tools/call",
+                            "params": {"name": "query_db", "arguments": {"sql": sql}}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for SQL bypass: {sql}"
+        );
+        let j: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(j["error"]["data"]["rule"], "sql_ast_readonly");
+    }
+    assert!(
+        captured_sqls.lock().await.is_empty(),
+        "blocked SQL bypasses reached upstream!"
+    );
+
+    // 2. Allowed non-canonical SQL must be rebuilt from AST before forwarding & audit hashing
+    let client_sql = "select  id, name  from  sales  where  name like 'a%';";
+    let expected_rebuilt = "SELECT id, name FROM sales WHERE name LIKE 'a%'";
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 100,
+                        "method": "tools/call",
+                        "params": {"name": "query_db", "arguments": {"sql": client_sql}}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let forwarded = captured_sqls.lock().await.clone();
+    assert_eq!(forwarded, vec![expected_rebuilt.to_string()]);
+
+    let audit_raw = std::fs::read_to_string(&audit_path).unwrap();
+    let expected_sha = sha256_hex(canonical_json(&json!({"sql": expected_rebuilt})).as_bytes());
+    let has_rebuilt_audit = audit_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .any(|e| {
+            e["decision"] == "ALLOW" && e["tool"] == "query_db" && e["args_sha256"] == expected_sha
+        });
+    assert!(
+        has_rebuilt_audit,
+        "expected ALLOW audit args_sha256 to hash rebuilt SQL"
+    );
+
+    // 3. Loop detection must treat whitespace/casing/semicolon variants as identical rebuilt SQL
+    let loop_variants = [
+        "select  id from  sales;",
+        "SELECT id FROM sales",
+        "select id from sales ;",
+        "SELECT  id  FROM  sales",
+    ];
+    let mut loop_statuses = Vec::new();
+    for (idx, sql) in loop_variants.iter().enumerate() {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+                    .header("Mcp-Session-Id", "sess-loop-rebuild")
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 200 + idx,
+                            "method": "tools/call",
+                            "params": {"name": "query_db", "arguments": {"sql": sql}}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        loop_statuses.push(resp.status());
+    }
+    assert_eq!(
+        loop_statuses,
+        vec![
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::TOO_MANY_REQUESTS,
+        ]
+    );
+
+    // 4. HITL payload_sha256 must bind to rebuilt SQL
+    let mut hitl_cfg: agent_guard_gateway::policy::PolicyConfig =
+        serde_yaml::from_str(&policy_yaml).unwrap();
+    hitl_cfg.tools.get_mut("query_db").unwrap().risk = agent_guard_gateway::policy::RiskLevel::High;
+    let hitl_policy = PolicyEngine::from_config(hitl_cfg);
+    let mut hitl_keys = HashMap::new();
+    hitl_keys.insert(
+        "test-kid".to_string(),
+        DecodingKey::from_rsa_pem(pub_pem.as_bytes()).unwrap(),
+    );
+    let hitl_verifier = JwksVerifier::from_static_keys(
+        "http://mock-oidc:8081".to_string(),
+        "agent-guard-mcp".to_string(),
+        hitl_keys,
+    );
+    let hitl_store = Arc::new(TestMemoryStore::default());
+    let hitl_audit_path = std::env::temp_dir().join(format!(
+        "agent_guard_sql_hitl_{}.jsonl",
+        uuid::Uuid::new_v4()
+    ));
+    let hitl_app = build_router(AppState {
+        verifier: hitl_verifier,
+        schema_pin: SchemaPinGuard::from_file(root.join("policies/tools.lock.json"), 10).unwrap(),
+        policy: hitl_policy,
+        circuit_breaker: CircuitBreaker::new(hitl_store.clone()),
+        hitl: HitlGate::new(hitl_store, "test-hitl-secret".to_string(), 300),
+        audit: AuditLogger::new(
+            &hitl_audit_path,
+            "test-audit-secret".to_string(),
+            None,
+            false,
+            "test-gw-hitl".to_string(),
+            true,
+        )
+        .unwrap(),
+        http: reqwest::Client::new(),
+        upstream_router: UpstreamRouter::new(upstream_url, HashMap::new()),
+        max_body_bytes: 262_144,
+        cors_allowed_origins: Vec::new(),
+        metrics: MetricsRegistry::new(),
+        metrics_bearer_token: None,
+        metrics_allow_unauthenticated: false,
+    });
+    let approver = mint(&priv_pem, "boss@acme-a.com", "tenant-a", vec!["approver"]);
+    let pending = hitl_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 300,
+                        "method": "tools/call",
+                        "params": {"name": "query_db", "arguments": {"sql": "select  id  from  sales;"}}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending.status(), StatusCode::ACCEPTED);
+    let pending_json: Value =
+        serde_json::from_slice(&pending.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let approval_id = pending_json["error"]["data"]["approval_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let approve_resp = hitl_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/approvals/{approval_id}/approve"))
+                .header(header::AUTHORIZATION, format!("Bearer {approver}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(approve_resp.status(), StatusCode::OK);
+
+    let replay_ok = hitl_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+                .header("x-agent-guard-approval-id", &approval_id)
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 301,
+                        "method": "tools/call",
+                        "params": {"name": "query_db", "arguments": {"sql": "SELECT id FROM sales"}}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay_ok.status(), StatusCode::OK);
+
+    let _ = std::fs::remove_file(&audit_path);
+    let _ = std::fs::remove_file(&hitl_audit_path);
+}

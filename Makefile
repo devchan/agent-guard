@@ -1,4 +1,4 @@
-.PHONY: up down logs test-rust test-python test redteam demo bench bench-fast verify-log compliance clean
+.PHONY: up down logs test-rust test-python test test-sql-diff redteam demo bench bench-fast verify-log compliance clean
 
 AUDIT_SECRET ?= dev-super-secret-audit-hmac-key-change-in-prod
 
@@ -19,6 +19,9 @@ test-python:
 	cd control && uv run ruff check . && uv run pytest
 
 test: test-rust test-python
+
+test-sql-diff:
+	./scripts/sql_diff_test.sh
 
 redteam:
 	cd control && uv run agent-guard redteam

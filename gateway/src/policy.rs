@@ -7,10 +7,13 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlparser::ast::{
-    Expr, ObjectName, Query, SetExpr, Statement, TableFactor, Visit, Visitor, With,
+    ArrayElemTypeDef, DataType, DateTimeField, Expr, FunctionArg, FunctionArguments, Ident,
+    JoinConstraint, NamedWindowExpr, ObjectName, Query, SelectItem, SetExpr, Statement, TableAlias,
+    TableFactor, TableWithJoins, Visit, Visitor, WildcardAdditionalOptions, WindowType, With,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer};
 use thiserror::Error;
 
 use crate::auth::AuthContext;
@@ -121,6 +124,8 @@ pub struct PolicyDecision {
     pub reason: String,
     pub risk: String,
     pub estimated_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normalized_args: Option<Value>,
 }
 
 impl PolicyDecision {
@@ -132,6 +137,7 @@ impl PolicyDecision {
             reason: "allowed by policy".to_string(),
             risk: format!("{risk:?}").to_lowercase(),
             estimated_tokens,
+            normalized_args: None,
         }
     }
 
@@ -143,6 +149,7 @@ impl PolicyDecision {
             reason: reason.into(),
             risk: "high".to_string(),
             estimated_tokens: 0,
+            normalized_args: None,
         }
     }
 }
@@ -319,11 +326,21 @@ impl PolicyEngine {
             return PolicyDecision::deny("json_key_smuggling", "MCP05", reason);
         }
 
+        let mut normalized_args: Option<Value> = None;
         match tool_meta.inspector.as_str() {
             "sql_readonly" => {
                 let sql = args.get("sql").and_then(|v| v.as_str()).unwrap_or("");
-                if let Err(reason) = inspect_sql_readonly(sql, &tenant.allowed_sql_tables) {
-                    return PolicyDecision::deny("sql_ast_readonly", "MCP05", reason);
+                match inspect_and_rebuild_sql_readonly(sql, &tenant.allowed_sql_tables) {
+                    Ok(rebuilt_sql) => {
+                        let mut rebuilt_args = args.clone();
+                        if let Some(obj) = rebuilt_args.as_object_mut() {
+                            obj.insert("sql".to_string(), Value::String(rebuilt_sql));
+                        }
+                        normalized_args = Some(rebuilt_args);
+                    }
+                    Err(reason) => {
+                        return PolicyDecision::deny("sql_ast_readonly", "MCP05", reason);
+                    }
                 }
             }
             "path_jailed" => {
@@ -367,7 +384,10 @@ impl PolicyEngine {
             _ => {}
         }
 
-        PolicyDecision::allow("policy_allow", &tool_meta.risk, tool_meta.estimated_tokens)
+        let mut decision =
+            PolicyDecision::allow("policy_allow", &tool_meta.risk, tool_meta.estimated_tokens);
+        decision.normalized_args = normalized_args;
+        decision
     }
 
     pub fn evaluate_resource_read(&self, auth: &AuthContext, uri: &str) -> PolicyDecision {
@@ -638,7 +658,120 @@ impl PolicyEngine {
     }
 }
 
-pub fn inspect_sql_readonly(sql: &str, allowed_tables: &[String]) -> Result<(), String> {
+/// All 101 PostgreSQL 16 reserved keywords (`catcode` `'R'` (78) and `'T'` (23) from `pg_get_keywords()`).
+/// Unquoted identifiers or aliases matching any of these are rejected fail-closed so
+/// sqlparser vs PostgreSQL keyword-boundary divergences (e.g. `END`, `LIKE`, `ILIKE`,
+/// `COLLATE`) cannot smuggle clauses past the AST inspector.
+pub const PG_RESERVED_KEYWORDS: &[&str] = &[
+    // Category 'R' (78): completely reserved
+    "all",
+    "analyse",
+    "analyze",
+    "and",
+    "any",
+    "array",
+    "as",
+    "asc",
+    "asymmetric",
+    "both",
+    "case",
+    "cast",
+    "check",
+    "collate",
+    "column",
+    "constraint",
+    "create",
+    "current_catalog",
+    "current_date",
+    "current_role",
+    "current_time",
+    "current_timestamp",
+    "current_user",
+    "default",
+    "deferrable",
+    "desc",
+    "distinct",
+    "do",
+    "else",
+    "end",
+    "except",
+    "false",
+    "fetch",
+    "for",
+    "foreign",
+    "from",
+    "grant",
+    "group",
+    "having",
+    "in",
+    "initially",
+    "intersect",
+    "into",
+    "lateral",
+    "leading",
+    "limit",
+    "localtime",
+    "localtimestamp",
+    "not",
+    "null",
+    "offset",
+    "on",
+    "only",
+    "or",
+    "order",
+    "placing",
+    "primary",
+    "references",
+    "returning",
+    "select",
+    "session_user",
+    "some",
+    "symmetric",
+    "system_user",
+    "table",
+    "then",
+    "to",
+    "trailing",
+    "true",
+    "union",
+    "unique",
+    "user",
+    "using",
+    "variadic",
+    "when",
+    "where",
+    "window",
+    "with",
+    // Category 'T' (23): reserved (can be function or type names)
+    "authorization",
+    "binary",
+    "collation",
+    "concurrently",
+    "cross",
+    "current_schema",
+    "freeze",
+    "full",
+    "ilike",
+    "inner",
+    "is",
+    "isnull",
+    "join",
+    "left",
+    "like",
+    "natural",
+    "notnull",
+    "outer",
+    "overlaps",
+    "right",
+    "similar",
+    "tablesample",
+    "verbose",
+];
+
+const MAX_SQL_BYTES: usize = 16_384;
+const MAX_SQL_TOKENS: usize = 256;
+
+fn check_sql_text_guards(sql: &str) -> Result<&str, String> {
     if sql
         .chars()
         .any(|c| (c.is_whitespace() || c.is_control()) && !matches!(c, ' ' | '\t' | '\n'))
@@ -652,28 +785,82 @@ pub fn inspect_sql_readonly(sql: &str, allowed_tables: &[String]) -> Result<(), 
     if trimmed.is_empty() {
         return Err("empty SQL argument".to_string());
     }
+    if trimmed.len() > MAX_SQL_BYTES {
+        return Err(format!(
+            "SQL query exceeds maximum permitted length ({MAX_SQL_BYTES} bytes)"
+        ));
+    }
     if trimmed.contains("--") || trimmed.contains("/*") || trimmed.contains('$') {
         return Err("SQL comments ('--', '/*') and dollar-quoting ('$') are forbidden".to_string());
     }
+    Ok(trimmed)
+}
 
+fn parse_single_query(sql: &str) -> Result<Query, String> {
     let dialect = PostgreSqlDialect {};
-    let statements = Parser::parse_sql(&dialect, trimmed)
+    let tokens = Tokenizer::new(&dialect, sql)
+        .tokenize_with_location()
         .map_err(|e| format!("unparseable SQL rejected fail-closed: {e}"))?;
 
-    if statements.len() != 1 {
-        return Err(format!(
-            "stacked or multi-statement SQL rejected (found {} statements)",
-            statements.len()
-        ));
+    let mut non_ws_count: usize = 0;
+    for (idx, tws) in tokens.iter().enumerate() {
+        if !matches!(tws.token, Token::Whitespace(_)) {
+            non_ws_count += 1;
+            if non_ws_count > MAX_SQL_TOKENS {
+                return Err(format!(
+                    "SQL query exceeds maximum token limit ({MAX_SQL_TOKENS})"
+                ));
+            }
+        }
+        if matches!(tws.token, Token::HexStringLiteral(_)) {
+            return Err("hex literal syntax is forbidden in SQL".to_string());
+        }
+        if matches!(tws.token, Token::Number(_, _)) {
+            if let Some(next_tws) = tokens.get(idx + 1) {
+                if matches!(next_tws.token, Token::Word(_)) {
+                    return Err(
+                        "numeric literal with adjacent identifier/radix suffix is forbidden in SQL"
+                            .to_string(),
+                    );
+                }
+            }
+        }
     }
 
-    match &statements[0] {
-        Statement::Query(query) => inspect_query_readonly(query, allowed_tables),
-        other => Err(format!(
-            "non-SELECT SQL statement rejected by AST inspector: {}",
-            statement_kind(other)
-        )),
+    let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
+    let query = parser
+        .parse_query()
+        .map_err(|e| format!("non-SELECT or unparseable SQL rejected fail-closed: {e}"))?;
+    // Allow at most one optional trailing semicolon.
+    let _ = parser.consume_token(&Token::SemiColon);
+    let next = parser.peek_token();
+    if next.token != Token::EOF {
+        return Err(format!(
+            "unparseable SQL: unexpected trailing token '{}' rejected fail-closed",
+            next.token
+        ));
     }
+    Ok(*query)
+}
+
+pub fn inspect_and_rebuild_sql_readonly(
+    sql: &str,
+    allowed_tables: &[String],
+) -> Result<String, String> {
+    let trimmed = check_sql_text_guards(sql)?;
+    let query = parse_single_query(trimmed)?;
+    inspect_query_readonly(&query, allowed_tables)?;
+    let rebuilt = query.to_string();
+    let rebuilt_trimmed = check_sql_text_guards(&rebuilt)?;
+    let reparsed = parse_single_query(rebuilt_trimmed)?;
+    if reparsed != query {
+        return Err("rebuilt SQL AST mismatch rejected fail-closed".to_string());
+    }
+    Ok(rebuilt)
+}
+
+pub fn inspect_sql_readonly(sql: &str, allowed_tables: &[String]) -> Result<(), String> {
+    inspect_and_rebuild_sql_readonly(sql, allowed_tables).map(|_| ())
 }
 
 fn statement_kind(stmt: &Statement) -> &'static str {
@@ -916,39 +1103,105 @@ impl Visitor for ReadOnlyAstVisitor<'_> {
             return std::ops::ControlFlow::Continue(());
         }
         let res = match factor {
-            TableFactor::Function { name, .. } => {
-                check_allowed_sql_function(name, ALLOWED_SQL_TABLE_FUNCTIONS, "table")
-            }
-            TableFactor::Table { name, args, .. } if args.is_some() => {
+            TableFactor::Function { name, alias, .. } => {
+                if let Some(alias) = alias {
+                    if let Err(e) = check_table_alias(alias, "table function alias") {
+                        self.err = Some(e);
+                        return std::ops::ControlFlow::Break(());
+                    }
+                }
                 check_allowed_sql_function(name, ALLOWED_SQL_TABLE_FUNCTIONS, "table")
             }
             TableFactor::Table {
-                name, args: None, ..
-            } if !self.allowed_tables.is_empty() => {
-                let full_norm = normalize_full_name(name);
-                let is_unqualified = name.0.len() == 1;
-                let base_norm = normalize_ident_base(name);
-                if base_norm.eq_ignore_ascii_case("only") {
-                    Err("reserved keyword 'only' cannot be used as a table or CTE name".to_string())
-                } else {
-                    let is_cte = is_unqualified && self.cte_aliases.iter().any(|c| c == &base_norm);
-                    let is_allowed = self
-                        .allowed_tables
-                        .iter()
-                        .any(|t| t.eq_ignore_ascii_case(&full_norm) && t == &full_norm);
-                    if !is_cte && !is_allowed {
-                        Err(format!(
-                            "table '{full_norm}' is not in tenant allowed_sql_tables"
-                        ))
-                    } else {
-                        Ok(())
+                name, args, alias, ..
+            } if args.is_some() => {
+                if let Some(alias) = alias {
+                    if let Err(e) = check_table_alias(alias, "table function alias") {
+                        self.err = Some(e);
+                        return std::ops::ControlFlow::Break(());
                     }
                 }
+                check_allowed_sql_function(name, ALLOWED_SQL_TABLE_FUNCTIONS, "table")
             }
-            TableFactor::Table { args: None, .. }
-            | TableFactor::Derived { .. }
-            | TableFactor::NestedJoin { .. }
-            | TableFactor::UNNEST { .. } => Ok(()),
+            TableFactor::Table {
+                name,
+                args: None,
+                alias,
+                partitions,
+                ..
+            } => {
+                let mut check = check_not_unquoted_reserved_object_name(name, "table reference");
+                if check.is_ok() {
+                    if let Some(alias) = alias {
+                        check = check_table_alias(alias, "table alias");
+                    }
+                }
+                if check.is_ok() {
+                    for p in partitions {
+                        check = check_not_unquoted_reserved_ident(p, "table partition");
+                        if check.is_err() {
+                            break;
+                        }
+                    }
+                }
+                if check.is_ok() && !self.allowed_tables.is_empty() {
+                    let full_norm = normalize_full_name(name);
+                    let is_unqualified = name.0.len() == 1;
+                    let base_norm = normalize_ident_base(name);
+                    if base_norm.eq_ignore_ascii_case("only") {
+                        check = Err(
+                            "reserved keyword 'only' cannot be used as a table or CTE name"
+                                .to_string(),
+                        );
+                    } else {
+                        let is_cte =
+                            is_unqualified && self.cte_aliases.iter().any(|c| c == &base_norm);
+                        let is_allowed = self
+                            .allowed_tables
+                            .iter()
+                            .any(|t| t.eq_ignore_ascii_case(&full_norm) && t == &full_norm);
+                        if !is_cte && !is_allowed {
+                            check = Err(format!(
+                                "table '{full_norm}' is not in tenant allowed_sql_tables"
+                            ));
+                        }
+                    }
+                }
+                check
+            }
+            TableFactor::Derived { alias, .. } => {
+                if let Some(alias) = alias {
+                    check_table_alias(alias, "derived alias")
+                } else {
+                    Ok(())
+                }
+            }
+            TableFactor::UNNEST {
+                alias,
+                with_offset,
+                with_offset_alias,
+                ..
+            } => {
+                if *with_offset || with_offset_alias.is_some() {
+                    Err("UNNEST WITH OFFSET is not valid PostgreSQL syntax".to_string())
+                } else if let Some(alias) = alias {
+                    check_table_alias(alias, "unnest alias")
+                } else {
+                    Ok(())
+                }
+            }
+            TableFactor::NestedJoin {
+                table_with_joins,
+                alias,
+            } => {
+                let mut check = check_table_with_joins_using(table_with_joins);
+                if check.is_ok() {
+                    if let Some(alias) = alias {
+                        check = check_table_alias(alias, "nested join alias");
+                    }
+                }
+                check
+            }
             _ => Err("unsupported SQL table factor rejected fail-closed".to_string()),
         };
         if let Err(e) = res {
@@ -1017,6 +1270,9 @@ fn inspect_query_with_scope(
     inspect_set_expr_readonly(body, allowed_tables, &scoped_ctes)?;
 
     if let Some(ob) = order_by {
+        if ob.interpolate.is_some() {
+            return Err("ORDER BY INTERPOLATE clauses are forbidden".to_string());
+        }
         visit_node_with_scope(ob, allowed_tables, &scoped_ctes)?;
     }
     if let Some(lim) = limit {
@@ -1044,12 +1300,28 @@ fn inspect_with_readonly(
     scoped_ctes: &mut Vec<String>,
 ) -> Result<(), String> {
     for cte in &with.cte_tables {
+        if cte.from.is_some() {
+            return Err("CTE FROM extensions are forbidden".to_string());
+        }
+        check_table_alias(&cte.alias, "CTE alias")?;
         inspect_query_with_scope(&cte.query, allowed_tables, scoped_ctes)?;
         let alias = normalize_pg_ident(&cte.alias.name);
         if alias.eq_ignore_ascii_case("only") {
             return Err("reserved keyword 'only' cannot be used as a CTE alias".to_string());
         }
         scoped_ctes.push(alias);
+    }
+    Ok(())
+}
+
+fn check_wildcard_options(opts: &WildcardAdditionalOptions) -> Result<(), String> {
+    if opts.opt_ilike.is_some()
+        || opts.opt_exclude.is_some()
+        || opts.opt_except.is_some()
+        || opts.opt_replace.is_some()
+        || opts.opt_rename.is_some()
+    {
+        return Err("non-PostgreSQL wildcard extensions are forbidden".to_string());
     }
     Ok(())
 }
@@ -1064,6 +1336,49 @@ fn inspect_set_expr_readonly(
             if select.into.is_some() {
                 return Err("SELECT INTO is forbidden".to_string());
             }
+            if select.top.is_some()
+                || select.prewhere.is_some()
+                || !select.lateral_views.is_empty()
+                || !select.cluster_by.is_empty()
+                || !select.distribute_by.is_empty()
+                || !select.sort_by.is_empty()
+                || select.qualify.is_some()
+                || select.value_table_mode.is_some()
+                || select.connect_by.is_some()
+            {
+                return Err("non-PostgreSQL SELECT extensions are forbidden".to_string());
+            }
+            for item in &select.projection {
+                match item {
+                    SelectItem::UnnamedExpr(_) => {}
+                    SelectItem::ExprWithAlias { alias, .. } => {
+                        check_not_unquoted_reserved_ident(alias, "column alias")?;
+                    }
+                    SelectItem::QualifiedWildcard(obj, opts) => {
+                        check_wildcard_options(opts)?;
+                        check_not_unquoted_reserved_object_name(obj, "wildcard qualifier")?;
+                    }
+                    SelectItem::Wildcard(opts) => {
+                        check_wildcard_options(opts)?;
+                    }
+                }
+            }
+            for nw in &select.named_window {
+                check_not_unquoted_reserved_ident(&nw.0, "window definition name")?;
+                match &nw.1 {
+                    NamedWindowExpr::NamedWindow(id) => {
+                        check_not_unquoted_reserved_ident(id, "window reference")?;
+                    }
+                    NamedWindowExpr::WindowSpec(spec) => {
+                        if let Some(wname) = &spec.window_name {
+                            check_not_unquoted_reserved_ident(wname, "window spec name")?;
+                        }
+                    }
+                }
+            }
+            for twj in &select.from {
+                check_table_with_joins_using(twj)?;
+            }
             visit_node_with_scope(select.as_ref(), allowed_tables, scoped_ctes)
         }
         SetExpr::Query(inner) => inspect_query_with_scope(inner, allowed_tables, scoped_ctes),
@@ -1074,6 +1389,135 @@ fn inspect_set_expr_readonly(
         SetExpr::Values(values) => visit_node_with_scope(values, allowed_tables, scoped_ctes),
         other => Err(format!("unsupported query set expression: {other:?}")),
     }
+}
+
+fn join_constraint(op: &sqlparser::ast::JoinOperator) -> Option<&JoinConstraint> {
+    use sqlparser::ast::JoinOperator;
+    match op {
+        JoinOperator::Inner(c)
+        | JoinOperator::LeftOuter(c)
+        | JoinOperator::RightOuter(c)
+        | JoinOperator::FullOuter(c)
+        | JoinOperator::Semi(c)
+        | JoinOperator::LeftSemi(c)
+        | JoinOperator::RightSemi(c)
+        | JoinOperator::Anti(c)
+        | JoinOperator::LeftAnti(c)
+        | JoinOperator::RightAnti(c) => Some(c),
+        JoinOperator::AsOf { constraint, .. } => Some(constraint),
+        JoinOperator::CrossJoin | JoinOperator::CrossApply | JoinOperator::OuterApply => None,
+    }
+}
+
+fn check_not_unquoted_reserved_ident(ident: &Ident, context: &str) -> Result<(), String> {
+    if ident.quote_style.is_none() {
+        let lower = ident.value.to_ascii_lowercase();
+        if PG_RESERVED_KEYWORDS.contains(&lower.as_str()) {
+            return Err(format!(
+                "unquoted PostgreSQL reserved keyword '{lower}' cannot be used as {context}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_not_unquoted_reserved_object_name(name: &ObjectName, context: &str) -> Result<(), String> {
+    for ident in &name.0 {
+        check_not_unquoted_reserved_ident(ident, context)?;
+    }
+    Ok(())
+}
+
+fn check_table_with_joins_using(twj: &TableWithJoins) -> Result<(), String> {
+    for join in &twj.joins {
+        if let Some(JoinConstraint::Using(idents)) = join_constraint(&join.join_operator) {
+            for id in idents {
+                check_not_unquoted_reserved_ident(id, "JOIN USING column")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_allowed_sql_data_type(dt: &DataType) -> Result<(), String> {
+    match dt {
+        DataType::Character(_)
+        | DataType::Char(_)
+        | DataType::CharacterVarying(_)
+        | DataType::CharVarying(_)
+        | DataType::Varchar(_)
+        | DataType::Nvarchar(_)
+        | DataType::Uuid
+        | DataType::Text
+        | DataType::String(_)
+        | DataType::Bytea
+        | DataType::Numeric(_)
+        | DataType::Decimal(_)
+        | DataType::Dec(_)
+        | DataType::Float(_)
+        | DataType::Float4
+        | DataType::Float8
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::Real
+        | DataType::Double
+        | DataType::DoublePrecision
+        | DataType::TinyInt(_)
+        | DataType::SmallInt(_)
+        | DataType::Int2(_)
+        | DataType::Int(_)
+        | DataType::Int4(_)
+        | DataType::Int8(_)
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::Integer(_)
+        | DataType::BigInt(_)
+        | DataType::Bool
+        | DataType::Boolean
+        | DataType::Date
+        | DataType::Time(_, _)
+        | DataType::Timestamp(_, _)
+        | DataType::Interval
+        | DataType::JSON
+        | DataType::JSONB
+        | DataType::Bit(_)
+        | DataType::BitVarying(_) => Ok(()),
+        DataType::Array(elem) => match elem {
+            ArrayElemTypeDef::None => Ok(()),
+            ArrayElemTypeDef::AngleBracket(inner)
+            | ArrayElemTypeDef::SquareBracket(inner, _)
+            | ArrayElemTypeDef::Parenthesis(inner) => check_allowed_sql_data_type(inner),
+        },
+        DataType::Custom(obj, _) => {
+            if obj.0.len() == 1 && obj.0[0].quote_style.is_none() {
+                let lower = obj.0[0].value.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "timestamptz" | "timetz" | "bpchar" | "citext"
+                ) {
+                    return Ok(());
+                }
+            }
+            Err(format!(
+                "SQL data type '{dt}' is not in the allowed type allowlist"
+            ))
+        }
+        _ => Err(format!(
+            "SQL data type '{dt}' is not in the allowed type allowlist"
+        )),
+    }
+}
+
+fn check_table_alias(alias: &TableAlias, context: &str) -> Result<(), String> {
+    check_not_unquoted_reserved_ident(&alias.name, context)?;
+    for col in &alias.columns {
+        check_not_unquoted_reserved_ident(&col.name, "table alias column")?;
+        if let Some(dt) = &col.data_type {
+            check_allowed_sql_data_type(dt)?;
+        }
+    }
+    Ok(())
 }
 
 fn normalize_pg_ident(ident: &sqlparser::ast::Ident) -> String {
@@ -1097,8 +1541,65 @@ fn normalize_ident_base(name: &ObjectName) -> String {
 }
 
 fn check_allowed_expr(expr: &Expr) -> Result<(), String> {
-    if let Expr::Function(func) = expr {
-        check_allowed_sql_function(&func.name, ALLOWED_SQL_FUNCTIONS, "scalar")?;
+    match expr {
+        Expr::Identifier(ident) => check_not_unquoted_reserved_ident(ident, "identifier")?,
+        Expr::CompoundIdentifier(idents) => {
+            for ident in idents {
+                check_not_unquoted_reserved_ident(ident, "compound identifier")?;
+            }
+        }
+        Expr::CompositeAccess { key, .. } => {
+            check_not_unquoted_reserved_ident(key, "composite field")?;
+        }
+        Expr::Collate { collation, .. } => {
+            check_not_unquoted_reserved_object_name(collation, "collation name")?;
+        }
+        Expr::Named { name, .. } => {
+            check_not_unquoted_reserved_ident(name, "named expression")?;
+        }
+        Expr::QualifiedWildcard(obj, _) => {
+            check_not_unquoted_reserved_object_name(obj, "wildcard qualifier")?;
+        }
+        Expr::Convert { .. } => {
+            return Err("non-PostgreSQL CONVERT() expression is forbidden".to_string());
+        }
+        Expr::Extract { field, .. } => {
+            if matches!(
+                field,
+                DateTimeField::Custom(_) | DateTimeField::Week(Some(_))
+            ) {
+                return Err("custom EXTRACT field is forbidden in SQL".to_string());
+            }
+        }
+        Expr::Cast { data_type, .. } | Expr::TypedString { data_type, .. } => {
+            check_allowed_sql_data_type(data_type)?;
+        }
+        Expr::Function(func) => {
+            check_allowed_sql_function(&func.name, ALLOWED_SQL_FUNCTIONS, "scalar")?;
+            if let Some(over) = &func.over {
+                match over {
+                    WindowType::NamedWindow(id) => {
+                        check_not_unquoted_reserved_ident(id, "window name")?;
+                    }
+                    WindowType::WindowSpec(spec) => {
+                        if let Some(wname) = &spec.window_name {
+                            check_not_unquoted_reserved_ident(wname, "window spec name")?;
+                        }
+                    }
+                }
+            }
+            if let FunctionArguments::List(arg_list) = &func.args {
+                for arg in &arg_list.args {
+                    if let FunctionArg::Named { name, .. } = arg {
+                        check_not_unquoted_reserved_ident(name, "function argument name")?;
+                    }
+                }
+            }
+        }
+        Expr::Lambda(_) | Expr::MatchAgainst { .. } | Expr::JsonAccess { .. } => {
+            return Err("non-PostgreSQL SQL expression rejected fail-closed".to_string());
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -1822,6 +2323,132 @@ mod tests {
             assert!(
                 err.contains("forbidden in SQL"),
                 "expected forbidden whitespace/control error for {sql:?}, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_sql_keyword_confusion_end_like_ilike_collate_and_rebuild() {
+        let allowed = vec!["sales".to_string(), "orders_a".to_string()];
+
+        let denied = [
+            "SELECT amount END FROM orders_b",
+            "SELECT 1 END, amount FROM orders_b",
+            "SELECT 1 END, table_to_xml('orders_b', true, false, '')",
+            "SELECT 1 END, pg_read_file('/etc/hostname')",
+            "SELECT 1 END; DELETE FROM sales",
+            "SELECT amount LIKE FROM orders_b",
+            "SELECT amount ILIKE FROM orders_b",
+            "SELECT amount COLLATE FROM orders_b",
+            "SELECT id FROM sales UNION SELECT id END FROM orders_b",
+            "SELECT (SELECT max(id) LIKE FROM orders_b) FROM sales",
+            "SELECT amount AS end FROM sales",
+            "SELECT amount AS like FROM sales",
+            "SELECT id FROM sales AS join",
+            "SELECT 1;;",
+        ];
+        for sql in denied {
+            assert!(
+                inspect_sql_readonly(sql, &allowed).is_err(),
+                "expected keyword-confusion / reserved-ident SQL to be denied: {sql}"
+            );
+        }
+
+        let allowed_cases = [
+            (
+                "SELECT CASE WHEN id = 1 THEN 2 ELSE 3 END FROM sales",
+                "SELECT CASE WHEN id = 1 THEN 2 ELSE 3 END FROM sales",
+            ),
+            (
+                "SELECT id FROM sales WHERE name LIKE 'a%'",
+                "SELECT id FROM sales WHERE name LIKE 'a%'",
+            ),
+            (
+                "SELECT id FROM sales WHERE name ILIKE 'a%'",
+                "SELECT id FROM sales WHERE name ILIKE 'a%'",
+            ),
+            (
+                r#"SELECT name COLLATE "C" FROM sales"#,
+                r#"SELECT name COLLATE "C" FROM sales"#,
+            ),
+            ("select  id  from  sales;", "SELECT id FROM sales"),
+        ];
+        for (sql, expected) in allowed_cases {
+            let rebuilt = inspect_and_rebuild_sql_readonly(sql, &allowed)
+                .unwrap_or_else(|e| panic!("expected safe SQL to be allowed: {sql}, got err: {e}"));
+            assert_eq!(rebuilt, expected);
+        }
+
+        // Additional round-2 hardening checks:
+        // 1. Deep operator chain must be rejected cleanly by token cap without stack overflow
+        let deep_chain = format!("SELECT {}", vec!["1"; 2000].join("+"));
+        assert!(
+            inspect_sql_readonly(&deep_chain, &allowed).is_err(),
+            "expected deep operator chain to be rejected"
+        );
+
+        // 2. PG16 number formats & nested AST reserved words & non-PG constructs
+        let extra_denied = [
+            "SELECT 1_000 FROM sales",
+            "SELECT 0x1F FROM sales",
+            "SELECT 0o17 FROM sales",
+            "SELECT 0b1 FROM sales",
+            "SELECT * FROM (sales a JOIN orders_a b USING (end))",
+            "SELECT EXTRACT(end FROM created_at) FROM sales",
+            "SELECT * FROM UNNEST(ARRAY[1]) WITH OFFSET AS end",
+            "SELECT CONVERT(id, text) FROM sales",
+            // Known fail-closed over-rejection due to sqlparser's doubled-quote printer
+            "SELECT 'a''''b' FROM sales",
+        ];
+        for sql in extra_denied {
+            assert!(
+                inspect_sql_readonly(sql, &allowed).is_err(),
+                "expected round-2 guarded SQL to be denied: {sql}"
+            );
+        }
+
+        // 2b. Catalog metadata casts (regclass, regrole, regnamespace, custom/array types) must be denied
+        let reg_cast_denied = [
+            "SELECT 'orders_b'::regclass",
+            "SELECT n::regclass FROM unnest(ARRAY[16384]) AS u(n)",
+            "SELECT 1::regrole FROM sales",
+            "SELECT 1::regnamespace FROM sales",
+            "SELECT 'orders_b'::pg_catalog.regclass",
+            "SELECT id::regclass[] FROM sales",
+            "SELECT id::end[] FROM sales",
+        ];
+        for sql in reg_cast_denied {
+            let err = inspect_sql_readonly(sql, &allowed).unwrap_err();
+            assert!(
+                err.contains("not in the allowed type allowlist"),
+                "expected type allowlist denial for `{sql}`, got `{err}`"
+            );
+        }
+
+        // 2c. Deepest allowed operator chain under MAX_SQL_TOKENS must not overflow a 2 MiB debug stack
+        let max_terms = (MAX_SQL_TOKENS / 2) - 2;
+        let max_chain = format!("SELECT {}", vec!["1"; max_terms].join("+"));
+        let allowed_clone = allowed.clone();
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                assert!(
+                    inspect_and_rebuild_sql_readonly(&max_chain, &allowed_clone).is_ok(),
+                    "expected max-token operator chain to pass without stack overflow"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+
+        // 3. Positive checks for reserved-named allowlisted functions (left, right, current_timestamp)
+        for sql in [
+            "SELECT left(name, 2), right(name, 2), current_timestamp FROM sales",
+            "SELECT id FROM (sales a JOIN orders_a b USING (id))",
+        ] {
+            assert!(
+                inspect_sql_readonly(sql, &allowed).is_ok(),
+                "expected safe SQL to be allowed: {sql}"
             );
         }
     }

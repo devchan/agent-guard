@@ -395,7 +395,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
             .into_response();
     }
 
-    let sanitized = match validate_and_rebuild_rpc(&rpc, method) {
+    let mut sanitized = match validate_and_rebuild_rpc(&rpc, method) {
         Ok(s) => s,
         Err(reason) => {
             let args_sha = sha256_hex(canonical_json(&rpc).as_bytes());
@@ -1010,11 +1010,11 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
 
     if method == "tools/call" {
         let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        let args = params
+        let mut args = params
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let args_sha = sha256_hex(canonical_json(&args).as_bytes());
+        let mut args_sha = sha256_hex(canonical_json(&args).as_bytes());
 
         let decision = state.policy.evaluate_tool_call(&auth, tool_name, &args);
         if !decision.allowed {
@@ -1058,6 +1058,27 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
                 )),
             )
                 .into_response();
+        }
+        if let Some(norm_args) = decision.normalized_args {
+            args = norm_args;
+            let Some(p) = sanitized
+                .rebuilt
+                .get_mut("params")
+                .and_then(|v| v.as_object_mut())
+            else {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(jsonrpc_error(
+                        rpc_id,
+                        -32603,
+                        "REQUEST_REBUILD_FAILED",
+                        json!({"detail": "missing params object in rebuilt tools/call request"}),
+                    )),
+                )
+                    .into_response();
+            };
+            p.insert("arguments".to_string(), args.clone());
+            args_sha = sha256_hex(canonical_json(&args).as_bytes());
         }
 
         let schema_keys: Option<Vec<String>> = match state
