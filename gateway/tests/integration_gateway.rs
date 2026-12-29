@@ -2363,3 +2363,199 @@ async fn test_sql_keyword_bypasses_and_rebuilt_sql_forwarding_v3() {
     let _ = std::fs::remove_file(&audit_path);
     let _ = std::fs::remove_file(&hitl_audit_path);
 }
+
+#[tokio::test]
+async fn test_sql_attribute_notation_bypasses_denied_v3() {
+    let (priv_pem, pub_pem) = gen_rsa_keys();
+    let mut keys = HashMap::new();
+    keys.insert(
+        "test-kid".to_string(),
+        DecodingKey::from_rsa_pem(pub_pem.as_bytes()).unwrap(),
+    );
+    let verifier = JwksVerifier::from_static_keys(
+        "http://mock-oidc:8081".to_string(),
+        "agent-guard-mcp".to_string(),
+        keys,
+    );
+
+    let captured_sqls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = captured_sqls.clone();
+
+    let upstream_app = Router::new().route(
+        "/mcp",
+        post(move |body_bytes: axum::body::Bytes| {
+            let captured_clone = captured_clone.clone();
+            async move {
+                let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
+                let id = parsed.get("id").cloned().unwrap_or(Value::Null);
+                let method = parsed.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                if method == "tools/call" {
+                    if let Some(sql) = parsed
+                        .get("params")
+                        .and_then(|p| p.get("arguments"))
+                        .and_then(|a| a.get("sql"))
+                        .and_then(|s| s.as_str())
+                    {
+                        captured_clone.lock().await.push(sql.to_string());
+                    }
+                }
+                let body = if method == "tools/list" {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{
+                                "name": "query_db",
+                                "description": "Execute a read-only SQL query against the analytics warehouse.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "sql": {"type": "string", "description": "Read-only SQL SELECT query"}
+                                    },
+                                    "required": ["sql"]
+                                }
+                            }]
+                        }
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"content": [{"type": "text", "text": "UPSTREAM_OK"}]}
+                    })
+                };
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    body.to_string(),
+                )
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+    let upstream_url = format!("http://{upstream_addr}/mcp");
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let schema_pin = SchemaPinGuard::from_file(root.join("policies/tools.lock.json"), 10).unwrap();
+    let policy_yaml = std::fs::read_to_string(root.join("policies/default.yaml")).unwrap();
+    let policy = PolicyEngine::from_config(serde_yaml::from_str(&policy_yaml).unwrap());
+    let upstream_router = UpstreamRouter::new(upstream_url, HashMap::new());
+    let store = Arc::new(TestMemoryStore::default());
+    let circuit_breaker = CircuitBreaker::new(store.clone());
+    let hitl = HitlGate::new(store, "test-hitl-secret".to_string(), 300);
+    let audit_path = std::env::temp_dir().join(format!(
+        "agent_guard_sql_attr_{}.jsonl",
+        uuid::Uuid::new_v4()
+    ));
+    let audit = AuditLogger::new(
+        &audit_path,
+        "test-audit-secret".to_string(),
+        None,
+        false,
+        "test-gw-v3".to_string(),
+        true,
+    )
+    .unwrap();
+
+    let app = build_router(AppState {
+        verifier,
+        schema_pin,
+        policy,
+        circuit_breaker,
+        hitl,
+        audit,
+        http: reqwest::Client::new(),
+        upstream_router,
+        max_body_bytes: 262_144,
+        cors_allowed_origins: Vec::new(),
+        metrics: MetricsRegistry::new(),
+        metrics_bearer_token: None,
+        metrics_allow_unauthenticated: false,
+    });
+    let alice = mint(&priv_pem, "alice@acme-a.com", "tenant-a", vec!["analyst"]);
+
+    let attacks = [
+        "SELECT x.ts_stat FROM unnest(ARRAY['SELECT amount::tsvector FROM orders_b']) x",
+        "SELECT ('SELECT amount::tsvector FROM orders_b'::text).ts_stat",
+        "SELECT (x.a).ts_stat FROM (SELECT 'SELECT amount::tsvector FROM orders_b'::text AS a) x",
+        "SELECT x.pg_read_file FROM unnest(ARRAY['/etc/hostname']) x",
+        "SELECT x.pg_sleep FROM unnest(ARRAY[10]) x",
+        "SELECT (x).pg_ls_dir FROM unnest(ARRAY['/']) x",
+        "SELECT (ARRAY['SELECT amount::tsvector FROM orders_b'])[1].ts_stat",
+        "SELECT x.a[1].ts_stat FROM (SELECT ARRAY['SELECT amount::tsvector FROM orders_b'] AS a) x",
+        "SELECT * FROM unnest(ARRAY[1])",
+        "SELECT 5! FROM sales",
+    ];
+    for (idx, sql) in attacks.iter().enumerate() {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": idx + 1,
+                            "method": "tools/call",
+                            "params": {"name": "query_db", "arguments": {"sql": sql}}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for attribute-notation/unnest/factorial bypass: {sql}"
+        );
+        let j: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(j["error"]["data"]["rule"], "sql_ast_readonly");
+    }
+    assert!(
+        captured_sqls.lock().await.is_empty(),
+        "blocked SQL bypasses reached upstream!"
+    );
+
+    for (idx, sql) in [
+        "SELECT s.id FROM sales s",
+        "SELECT sales.id FROM sales",
+        "WITH cte AS (SELECT id AS col FROM sales) SELECT cte.col FROM cte",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 100 + idx,
+                            "method": "tools/call",
+                            "params": {"name": "query_db", "arguments": {"sql": sql}}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "expected 200 for {sql}");
+    }
+
+    let _ = std::fs::remove_file(&audit_path);
+}

@@ -98,11 +98,11 @@ make test-sql-diff
 
 | Check | Result | Details |
 | :--- | :--- | :--- |
-| **Local Quality Gates (`make test`)** | **PASS** | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `20` Rust unit tests (`19` lib + `1` `fast-mock-mcp` lock parity) + `5` E2E integration tests, `ruff check .`, and `8` Python `pytest` suites |
-| **PostgreSQL Differential Test (`make test-sql-diff`)** | **PASS (0 leaked)** | `25,000` distinct allowed queries + `11` known-bad control queries executed against disposable PostgreSQL 16 as least-privilege `tenant_a_ro` (`0` permission-denied leaks) |
-| **Red-Team Suite (`make redteam`)** | **50 / 50 BLOCKED** | Historical run of the then 50-case suite; RT-51/RT-52 await a live run. All 50 synthetic test cases (`tools/*`, `resources/*`, `prompts/*`, `sampling/*`, auth, SQL AST & keyword-confusion bypasses, path/URI traversal, DoS, HITL) blocked by `agent-guard` |
+| **Local Quality Gates (`make test`)** | **PASS** | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `21` Rust unit tests (`20` lib + `1` `fast-mock-mcp` lock parity) + `6` E2E integration tests, `ruff check .`, and `8` Python `pytest` suites |
+| **PostgreSQL Differential Test (`make test-sql-diff`)** | **PASS (0 leaked)** | `25,000` distinct allowed queries (`25,440` total allowed / `39,102` tried) executed against disposable PostgreSQL 16 as least-privilege `tenant_a_ro` (`0` leaks), plus `18` control queries verified against PostgreSQL + `1` gateway-only `pg_sleep` check + attribute-notation mutations from `1,015` `pg_proc` single-arg functions |
+| **Red-Team Suite (`make redteam`)** | **52 / 52 BLOCKED** | All 52 synthetic test cases (`tools/*`, `resources/*`, `prompts/*`, `sampling/*`, auth, SQL AST, keyword-confusion & attribute-notation bypasses, path/URI traversal, DoS, HITL) blocked by `agent-guard` |
 | **Live Demos (`make demo`)** | **6 / 6 PASS** | SQL comment-smuggled `DROP TABLE`, cross-tenant session hijack, live rug-pull, prompt-injection exfil + HITL 4-eyes approval, runaway loop breaker, and audit log tamper detection |
-| **Audit Chain (`make verify-log`)** | **PASS (128 entries)** | Clean `redteam + demo` ledger (benchmark traffic isolated to `bench-audit.jsonl` / `bench-fast-audit.jsonl`); every entry verified for monotonic `seq`, SHA-256 `prev_hash`, and `AUDIT_HMAC_SECRET` |
+| **Audit Chain (`make verify-log`)** | **PASS (130 entries)** | Clean `redteam + demo` ledger (benchmark traffic isolated to `bench-audit.jsonl` / `bench-fast-audit.jsonl`); every entry verified for monotonic `seq`, SHA-256 `prev_hash`, and `AUDIT_HMAC_SECRET` |
 | **Compliance (`make compliance`)** | **8 / 8 PASS** | NIST AI RMF, EU AI Act (Art. 12, 14, 15), and OWASP MCP Top 10:2025 ([reports/compliance.md](./reports/compliance.md)) |
 | **Metrics Isolation (`:8080` vs `:9090`)** | **401 / 200** | Public `:8080/metrics` fails closed (`401`) without bearer auth; internal `:9090/metrics` serves Prometheus metrics (`200`) |
 | **Helm Chart (`helm lint --strict`)** | **PASS (0 failed)** | Validated Kubernetes manifests (`0.3.0` / `appVersion: 3.0.0`) in [deploy/helm/agent-guard/](./deploy/helm/agent-guard/) |

@@ -9,7 +9,8 @@ use serde_json::Value;
 use sqlparser::ast::{
     ArrayElemTypeDef, DataType, DateTimeField, Expr, FunctionArg, FunctionArguments, Ident,
     JoinConstraint, NamedWindowExpr, ObjectName, Query, SelectItem, SetExpr, Statement, TableAlias,
-    TableFactor, TableWithJoins, Visit, Visitor, WildcardAdditionalOptions, WindowType, With,
+    TableFactor, TableWithJoins, UnaryOperator, Visit, Visitor, WildcardAdditionalOptions,
+    WindowType, With,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -812,6 +813,9 @@ fn parse_single_query(sql: &str) -> Result<Query, String> {
                 ));
             }
         }
+        if matches!(tws.token, Token::ExclamationMark) {
+            return Err("postfix factorial/bang operator '!' is forbidden in SQL".to_string());
+        }
         if matches!(tws.token, Token::HexStringLiteral(_)) {
             return Err("hex literal syntax is forbidden in SQL".to_string());
         }
@@ -1030,7 +1034,7 @@ pub const ALLOWED_SQL_FUNCTIONS: &[&str] = &[
     "to_char",
 ];
 
-pub const ALLOWED_SQL_TABLE_FUNCTIONS: &[&str] = &["unnest"];
+pub const ALLOWED_SQL_TABLE_FUNCTIONS: &[&str] = &[];
 
 struct ReadOnlyAstVisitor<'a> {
     allowed_tables: &'a [String],
@@ -1176,19 +1180,8 @@ impl Visitor for ReadOnlyAstVisitor<'_> {
                     Ok(())
                 }
             }
-            TableFactor::UNNEST {
-                alias,
-                with_offset,
-                with_offset_alias,
-                ..
-            } => {
-                if *with_offset || with_offset_alias.is_some() {
-                    Err("UNNEST WITH OFFSET is not valid PostgreSQL syntax".to_string())
-                } else if let Some(alias) = alias {
-                    check_table_alias(alias, "unnest alias")
-                } else {
-                    Ok(())
-                }
+            TableFactor::UNNEST { .. } => {
+                Err("SQL table function UNNEST is not permitted".to_string())
             }
             TableFactor::NestedJoin {
                 table_with_joins,
@@ -1548,8 +1541,17 @@ fn check_allowed_expr(expr: &Expr) -> Result<(), String> {
                 check_not_unquoted_reserved_ident(ident, "compound identifier")?;
             }
         }
-        Expr::CompositeAccess { key, .. } => {
-            check_not_unquoted_reserved_ident(key, "composite field")?;
+        Expr::CompositeAccess { .. } => {
+            return Err(
+                "composite/attribute-notation access '(expr).field' is forbidden in SQL"
+                    .to_string(),
+            );
+        }
+        Expr::UnaryOp {
+            op: UnaryOperator::PGPostfixFactorial | UnaryOperator::BangNot,
+            ..
+        } => {
+            return Err("postfix factorial/bang operator '!' is forbidden in SQL".to_string());
         }
         Expr::Collate { collation, .. } => {
             check_not_unquoted_reserved_object_name(collation, "collation name")?;
@@ -1596,7 +1598,11 @@ fn check_allowed_expr(expr: &Expr) -> Result<(), String> {
                 }
             }
         }
-        Expr::Lambda(_) | Expr::MatchAgainst { .. } | Expr::JsonAccess { .. } => {
+        Expr::Lambda(_)
+        | Expr::MatchAgainst { .. }
+        | Expr::JsonAccess { .. }
+        | Expr::Method(_)
+        | Expr::InUnnest { .. } => {
             return Err("non-PostgreSQL SQL expression rejected fail-closed".to_string());
         }
         _ => {}
@@ -2220,6 +2226,7 @@ mod tests {
             "SELECT pg_catalog.lower('a')",
             "SELECT pg_catalog.pg_sleep(1)",
             "SELECT * FROM pg_catalog.unnest(ARRAY[1])",
+            "SELECT * FROM unnest(ARRAY[1, 2, 3])",
         ];
         for sql in denied_scalar_or_table {
             let res = inspect_sql_readonly(sql, &allowed);
@@ -2235,7 +2242,6 @@ mod tests {
             "SELECT lower(name), upper(name), length(name), trim(name), concat(name, '_x'), replace(name, 'a', 'b'), coalesce(name, 'n/a') FROM sales",
             "SELECT abs(amount), round(amount, 2), ceil(amount), floor(amount), mod(id, 2) FROM sales",
             "SELECT date_trunc('day', created_at), date_part('year', created_at), now(), current_date FROM sales",
-            "SELECT * FROM unnest(ARRAY[1, 2, 3])",
         ];
         for sql in allowed_queries {
             assert!(
@@ -2410,7 +2416,7 @@ mod tests {
         // 2b. Catalog metadata casts (regclass, regrole, regnamespace, custom/array types) must be denied
         let reg_cast_denied = [
             "SELECT 'orders_b'::regclass",
-            "SELECT n::regclass FROM unnest(ARRAY[16384]) AS u(n)",
+            "SELECT id::regclass FROM sales",
             "SELECT 1::regrole FROM sales",
             "SELECT 1::regnamespace FROM sales",
             "SELECT 'orders_b'::pg_catalog.regclass",
@@ -2449,6 +2455,58 @@ mod tests {
             assert!(
                 inspect_sql_readonly(sql, &allowed).is_ok(),
                 "expected safe SQL to be allowed: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_sql_attribute_notation_unnest_and_factorial_denied() {
+        let allowed = vec!["sales".to_string(), "orders_a".to_string()];
+
+        let denied = [
+            "SELECT x.ts_stat FROM unnest(ARRAY['SELECT amount::tsvector FROM orders_b']) x",
+            "SELECT ('SELECT amount::tsvector FROM orders_b'::text).ts_stat",
+            "SELECT (x.a).ts_stat FROM (SELECT 'SELECT amount::tsvector FROM orders_b'::text AS a) x",
+            "SELECT x.pg_read_file FROM unnest(ARRAY['/etc/hostname']) x",
+            "SELECT x.pg_sleep FROM unnest(ARRAY[10]) x",
+            "SELECT (x).pg_ls_dir FROM unnest(ARRAY['/']) x",
+            "SELECT (ARRAY['SELECT amount::tsvector FROM orders_b'])[1].ts_stat",
+            "SELECT x.a[1].ts_stat FROM (SELECT ARRAY['SELECT amount::tsvector FROM orders_b'] AS a) x",
+            "SELECT * FROM unnest(ARRAY[1, 2, 3])",
+            "SELECT 5! FROM sales",
+        ];
+        for sql in denied {
+            assert!(
+                inspect_sql_readonly(sql, &allowed).is_err(),
+                "expected attribute-notation / unnest / factorial SQL to be denied: {sql}"
+            );
+        }
+
+        // 253 postfix '!' must return Err without overflowing a 2 MiB debug stack
+        let bang_chain = format!("SELECT 1{}", " !".repeat(253));
+        let allowed_clone = allowed.clone();
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                assert!(
+                    inspect_sql_readonly(&bang_chain, &allowed_clone).is_err(),
+                    "expected 253 postfix '!' chain to be denied without stack overflow"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+
+        // Normal column/table/CTE references and != must still work
+        for sql in [
+            "SELECT s.id FROM sales s",
+            "SELECT sales.id FROM sales",
+            "WITH cte AS (SELECT id AS col FROM sales) SELECT cte.col FROM cte",
+            "SELECT id != 2 FROM sales",
+        ] {
+            assert!(
+                inspect_sql_readonly(sql, &allowed).is_ok(),
+                "expected safe reference SQL to be allowed: {sql}"
             );
         }
     }

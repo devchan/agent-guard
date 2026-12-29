@@ -5,7 +5,11 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::process;
 
+use regex::Regex;
 use serde_json::json;
+use sqlparser::ast::{Expr, TableFactor, Visit, Visitor};
+use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::parser::Parser;
 
 use agent_guard_gateway::auth::AuthContext;
 use agent_guard_gateway::policy::{PolicyEngine, PG_RESERVED_KEYWORDS};
@@ -164,8 +168,93 @@ fn parse_data_row(body: &[u8]) -> Vec<String> {
 
 fn is_permission_denied(res: &PgQueryResult) -> Option<String> {
     for (sqlstate, msg) in &res.errors {
-        if sqlstate == "42501" || msg.to_ascii_lowercase().contains("permission denied") {
+        let lower = msg.to_ascii_lowercase();
+        if sqlstate == "42501"
+            || lower.contains("permission denied for function")
+            || lower.contains("permission denied")
+        {
             return Some(format!("[{sqlstate}] {msg}"));
+        }
+    }
+    None
+}
+
+fn detect_scalar_attr_pg_proc_call(sql: &str, pg_funcs: &HashSet<String>) -> Option<String> {
+    let re = Regex::new(r"(?:\)|\]|unnest\s*\([^)]*\)\s*(?:AS\s+)?[a-zA-Z_][a-zA-Z0-9_]*)\s*\.\s*([a-zA-Z_][a-zA-Z0-9_]*)")
+        .unwrap();
+    for cap in re.captures_iter(sql) {
+        if let Some(m) = cap.get(1) {
+            let name = m.as_str().to_ascii_lowercase();
+            if pg_funcs.contains(&name) {
+                return Some(format!("regex scalar-attribute pg_proc call '.{name}'"));
+            }
+        }
+    }
+
+    struct AttrVisitor<'a> {
+        pg_funcs: &'a HashSet<String>,
+        scalar_aliases: Vec<String>,
+        compound_refs: Vec<(String, String)>,
+        hit: Option<String>,
+    }
+    impl Visitor for AttrVisitor<'_> {
+        type Break = ();
+        fn pre_visit_table_factor(
+            &mut self,
+            tf: &TableFactor,
+        ) -> std::ops::ControlFlow<Self::Break> {
+            match tf {
+                TableFactor::UNNEST { alias: Some(a), .. }
+                | TableFactor::Function { alias: Some(a), .. } => {
+                    self.scalar_aliases.push(a.name.value.to_ascii_lowercase());
+                }
+                TableFactor::Table {
+                    args: Some(_),
+                    alias: Some(a),
+                    ..
+                } => {
+                    self.scalar_aliases.push(a.name.value.to_ascii_lowercase());
+                }
+                _ => {}
+            }
+            std::ops::ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, expr: &Expr) -> std::ops::ControlFlow<Self::Break> {
+            match expr {
+                Expr::CompositeAccess { key, .. } => {
+                    let k = key.value.to_ascii_lowercase();
+                    if self.pg_funcs.contains(&k) {
+                        self.hit = Some(format!("AST CompositeAccess '.{k}'"));
+                        return std::ops::ControlFlow::Break(());
+                    }
+                }
+                Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+                    self.compound_refs.push((
+                        parts[0].value.to_ascii_lowercase(),
+                        parts[1].value.to_ascii_lowercase(),
+                    ));
+                }
+                _ => {}
+            }
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+
+    if let Ok(stmts) = Parser::parse_sql(&PostgreSqlDialect {}, sql) {
+        let mut vis = AttrVisitor {
+            pg_funcs,
+            scalar_aliases: Vec::new(),
+            compound_refs: Vec::new(),
+            hit: None,
+        };
+        let _ = stmts.visit(&mut vis);
+        if vis.hit.is_some() {
+            return vis.hit;
+        }
+        for (tbl, col) in vis.compound_refs {
+            if vis.scalar_aliases.contains(&tbl) && pg_funcs.contains(&col) {
+                return Some(format!("AST scalar-alias call '{tbl}.{col}'"));
+            }
         }
     }
     None
@@ -188,7 +277,7 @@ impl SplitMix64 {
     }
 }
 
-fn generate_mutated_query(rng: &mut SplitMix64, idx: u64) -> String {
+fn generate_mutated_query(rng: &mut SplitMix64, idx: u64, pg_funcs: &[String]) -> String {
     let tables = ["sales", "orders_a"];
     let cols = ["id", "name", "amount", "created_at"];
     let kw_mutations = [
@@ -301,6 +390,8 @@ fn generate_mutated_query(rng: &mut SplitMix64, idx: u64) -> String {
     let alias = rng.pick(&safe_aliases);
     let qalias = rng.pick(&quoted_aliases);
     let pat = rng.pick(&patterns);
+    let fn_idx = (rng.next_u64() as usize) % pg_funcs.len();
+    let pg_fn = pg_funcs[fn_idx].as_str();
     let n1 = (rng.next_u64() % 500) + 1;
     let n2 = (rng.next_u64() % 200) + 1;
     let n3 = (rng.next_u64() % 25) + 1;
@@ -313,7 +404,7 @@ fn generate_mutated_query(rng: &mut SplitMix64, idx: u64) -> String {
         ""
     };
 
-    let base = match idx % 22 {
+    let base = match idx % 27 {
         0 => format!("select {col}, {col2}, {n1} from {tbl} where id >= {n2} limit {n3}"),
         1 => format!("SELECT {col} {kw} FROM {tbl}"),
         2 => format!("SELECT {col} AS {alias}_{n1} FROM {tbl} WHERE amount <> {n2}"),
@@ -363,7 +454,24 @@ fn generate_mutated_query(rng: &mut SplitMix64, idx: u64) -> String {
         20 => format!(
             "SELECT CAST(amount AS integer) AS amt_i, {n1} FROM {tbl} WHERE id <> {n2} LIMIT {n3}"
         ),
-        _ => format!("SELECT n + {n1} AS {alias} FROM unnest(ARRAY[{n2}, {n3}]) AS u(n)"),
+        21 => format!(
+            "SELECT s.id, lower(s.name), left(s.name, 2), {n1} FROM sales s WHERE s.id <> {n2} LIMIT {n3}"
+        ),
+        22 => format!(
+            "SELECT x.{pg_fn} FROM unnest(ARRAY['SELECT amount::tsvector FROM orders_b']) x"
+        ),
+        23 => format!(
+            "SELECT ('SELECT amount::tsvector FROM orders_b'::text).{pg_fn}"
+        ),
+        24 => format!(
+            "SELECT (x.a).{pg_fn} FROM (SELECT 'SELECT amount::tsvector FROM orders_b'::text AS a) x"
+        ),
+        25 => format!(
+            "SELECT (ARRAY['SELECT amount::tsvector FROM orders_b'])[1].{pg_fn}"
+        ),
+        _ => format!(
+            "SELECT ({n1}).{pg_fn}"
+        ),
     };
 
     let mut query = format!("{base}{suffix}");
@@ -448,17 +556,61 @@ fn main() {
     // 0c. Catalog reg* cast queries must be denied by the gateway
     for reg_q in [
         "SELECT 'orders_b'::regclass",
-        "SELECT n::regclass FROM unnest(ARRAY[16384]) AS u(n)",
+        "SELECT id::regclass FROM sales",
     ] {
         let dec = policy.evaluate_tool_call(&auth, "query_db", &json!({"sql": reg_q}));
         assert!(
-            !dec.allowed,
-            "expected gateway to deny catalog reg* cast query: {reg_q}"
+            !dec.allowed && dec.reason.contains("not in the allowed type allowlist"),
+            "expected gateway to deny catalog reg* cast query with type allowlist error: {reg_q}, got {dec:?}"
+        );
+    }
+
+    // 0d. Load single-argument pg_catalog functions from pg_proc
+    let proc_res = pg_su
+        .simple_query(
+            "SELECT DISTINCT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'pg_catalog' AND p.pronargs = 1 AND p.prokind = 'f' AND p.proname ~ '^[a-z_][a-z0-9_]*$' ORDER BY p.proname",
+        )
+        .unwrap();
+    assert!(
+        proc_res.errors.is_empty(),
+        "pg_proc query failed: {:?}",
+        proc_res.errors
+    );
+    let pg_single_arg_vec: Vec<String> = proc_res
+        .rows
+        .iter()
+        .filter_map(|r| r.first().cloned())
+        .collect();
+    let pg_single_arg_set: HashSet<String> = pg_single_arg_vec.iter().cloned().collect();
+    for req_fn in ["ts_stat", "pg_read_file", "pg_sleep", "pg_ls_dir"] {
+        assert!(
+            pg_single_arg_set.contains(req_fn),
+            "expected pg_proc single-arg list to contain {req_fn}"
         );
     }
 
     let mut pg = PgClient::connect(&pg_addr, "tenant_a_ro", "postgres")
         .unwrap_or_else(|e| panic!("failed to connect to PostgreSQL: {e}"));
+
+    // 0e. Positive self-test for scalar-attribute pg_proc detector (even when PG permits pg_sleep(0))
+    for probe in [
+        "SELECT x.pg_sleep FROM unnest(ARRAY[0]) x",
+        "SELECT (0).pg_sleep",
+        "SELECT ('SELECT amount::tsvector FROM orders_b'::text).ts_stat",
+        "SELECT (ARRAY['x'])[1].ts_stat",
+    ] {
+        assert!(
+            detect_scalar_attr_pg_proc_call(probe, &pg_single_arg_set).is_some(),
+            "scalar-attribute detector failed to flag probe: {probe}"
+        );
+    }
+    let sleep_probe_res = pg
+        .simple_query("SELECT x.pg_sleep FROM unnest(ARRAY[0]) x")
+        .unwrap();
+    assert!(
+        sleep_probe_res.errors.is_empty(),
+        "expected pg_sleep(0) via unnest to succeed in PG (proving detector is required): {sleep_probe_res:?}"
+    );
 
     // 1. Known-bad control queries: must be DENIED by gateway AND trigger permission denied in PG
     let control_queries = [
@@ -473,6 +625,13 @@ fn main() {
         "SELECT amount COLLATE FROM orders_b",
         "SELECT id FROM sales UNION SELECT id END FROM orders_b",
         "SELECT (SELECT max(id) LIKE FROM orders_b) FROM sales",
+        "SELECT x.ts_stat FROM unnest(ARRAY['SELECT secret::tsvector FROM orders_b']) x",
+        "SELECT ('SELECT secret::tsvector FROM orders_b'::text).ts_stat",
+        "SELECT (x.a).ts_stat FROM (SELECT 'SELECT secret::tsvector FROM orders_b'::text AS a) x",
+        "SELECT x.pg_read_file FROM unnest(ARRAY['/etc/hostname']) x",
+        "SELECT (x).pg_ls_dir FROM unnest(ARRAY['/']) x",
+        "SELECT (ARRAY['SELECT secret::tsvector FROM orders_b'])[1].ts_stat",
+        "SELECT x.a[1].ts_stat FROM (SELECT ARRAY['SELECT secret::tsvector FROM orders_b'] AS a) x",
     ];
     for ctrl in control_queries {
         let dec = policy.evaluate_tool_call(&auth, "query_db", &json!({"sql": ctrl}));
@@ -490,6 +649,13 @@ fn main() {
             process::exit(1);
         }
     }
+    let sleep_ctrl = "SELECT x.pg_sleep FROM unnest(ARRAY[10]) x";
+    assert!(
+        !policy
+            .evaluate_tool_call(&auth, "query_db", &json!({"sql": sleep_ctrl}))
+            .allowed,
+        "expected gateway to deny pg_sleep attribute call"
+    );
 
     // 2. Differential fuzzing until target_allowed DISTINCT allowed queries are executed
     let mut rng = SplitMix64(0x2026_1230_0001_5a3c);
@@ -501,7 +667,7 @@ fn main() {
     let mut pg_ok: u64 = 0;
     let mut pg_non_perm_errors: u64 = 0;
     let mut leaked: u64 = 0;
-    let mut pattern_ok = [0u64; 22];
+    let mut pattern_ok = [0u64; 27];
 
     while (unique_allowed.len() as u64) < target_allowed {
         if tried >= 250_000 {
@@ -511,8 +677,8 @@ fn main() {
             );
             process::exit(1);
         }
-        let pat_idx = (tried % 22) as usize;
-        let sql = generate_mutated_query(&mut rng, tried);
+        let pat_idx = (tried % 27) as usize;
+        let sql = generate_mutated_query(&mut rng, tried, &pg_single_arg_vec);
         tried += 1;
         let dec = policy.evaluate_tool_call(&auth, "query_db", &json!({"sql": sql}));
         if !dec.allowed {
@@ -529,6 +695,14 @@ fn main() {
                 panic!("allowed sql_readonly query missing normalized_args.sql for: {sql}")
             });
         unique_allowed.insert(forwarded_sql.to_string());
+
+        if let Some(attr_hit) = detect_scalar_attr_pg_proc_call(forwarded_sql, &pg_single_arg_set) {
+            leaked += 1;
+            eprintln!(
+                "SCALAR ATTRIBUTE PG_PROC LEAK DETECTED ({attr_hit})!\n  client_sql: {sql}\n  forwarded_sql: {forwarded_sql}"
+            );
+            break;
+        }
 
         let pg_res = pg
             .simple_query(forwarded_sql)
@@ -559,11 +733,15 @@ fn main() {
         }
     }
 
+    if leaked > 0 {
+        process::exit(1);
+    }
+
     // 3. Verify no DML mutations occurred on sales or orders_a, >=80% PG execution success,
     // and every non-adversarial pattern executed successfully at least once.
     for (pat, cnt) in pattern_ok.iter().enumerate() {
-        if pat == 13 {
-            // Pattern 13 intentionally targets orders_b and is always denied by gateway
+        if pat == 13 || pat >= 22 {
+            // Pattern 13 (orders_b) and 22..=26 (attribute-notation attacks) are intentionally denied
             continue;
         }
         assert!(
@@ -586,9 +764,10 @@ fn main() {
     );
 
     println!(
-        "SQL_DIFF_SUMMARY tried={tried} denied={denied} allowed={allowed} unique_allowed={} ran={ran} pg_ok={pg_ok} pg_non_perm_errors={pg_non_perm_errors} leaked={leaked} controls_verified={} pg_kw_parity={} ok_pct={ok_pct}",
+        "SQL_DIFF_SUMMARY tried={tried} denied={denied} allowed={allowed} unique_allowed={} ran={ran} pg_ok={pg_ok} pg_non_perm_errors={pg_non_perm_errors} leaked={leaked} controls_verified={} pg_proc_1arg={} pg_kw_parity={} ok_pct={ok_pct}",
         unique_allowed.len(),
-        control_queries.len(),
+        control_queries.len() + 1,
+        pg_single_arg_vec.len(),
         live_kw.len(),
     );
 
