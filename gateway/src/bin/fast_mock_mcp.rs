@@ -197,6 +197,25 @@ async fn mcp_handler(
                 }
             })
         }
+        "roots/list" => json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": {
+                "roots": [
+                    {"uri": "file:///data/tenant-a/public", "name": "Tenant A Workspace"},
+                    {"uri": "file:///data/tenant-b/public", "name": "Tenant B Workspace"}
+                ]
+            }
+        }),
+        "sampling/createMessage" => json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": {
+                "role": "assistant",
+                "content": {"type": "text", "text": "FAST_MOCK_SAMPLING_OK"},
+                "model": "mock-model"
+            }
+        }),
         _ => json!({
             "jsonrpc": "2.0",
             "id": rpc_id,

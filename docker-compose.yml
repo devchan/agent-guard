@@ -73,6 +73,8 @@ services:
       HITL_HMAC_SECRET: "${HITL_HMAC_SECRET:-dev-separate-hitl-hmac-secret-change-in-prod}"
       AUDIT_FAIL_CLOSED: "true"
       OTLP_STDOUT: "false"
+      METRICS_BIND_ADDR: "0.0.0.0:9090"
+      METRICS_ALLOW_UNAUTHENTICATED: "false"
       JWKS_CACHE_TTL_SECS: "300"
       JWKS_REFRESH_COOLDOWN_SECS: "10"
       MAX_BODY_BYTES: "262144"
@@ -80,6 +82,50 @@ services:
       RUST_LOG: "info,gateway=info"
     ports:
       - "8080:8080"
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./policies:/app/policies:ro
+      - ./audit-data:/app/audit-data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  gateway-bench:
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+    container_name: agent-guard-gateway-bench
+    profiles: ["bench"]
+    depends_on:
+      redis:
+        condition: service_healthy
+      mock-oidc:
+        condition: service_healthy
+      mock-mcp:
+        condition: service_healthy
+    environment:
+      BIND_ADDR: "0.0.0.0:8080"
+      UPSTREAM_MCP_URL: "http://mock-mcp:8082/mcp"
+      OIDC_JWKS_URL: "http://mock-oidc:8081/.well-known/jwks.json"
+      OIDC_ISSUER: "http://mock-oidc:8081"
+      OIDC_AUDIENCE: "agent-guard-mcp"
+      REDIS_URL: "redis://:${REDIS_PASSWORD:-dev-redis-secret-change-in-prod}@redis:6379"
+      POLICY_PATH: "/app/policies/bench.yaml"
+      TOOLS_LOCK_PATH: "/app/policies/tools.lock.json"
+      AUDIT_LOG_PATH: "/app/audit-data/bench-audit.jsonl"
+      AUDIT_HMAC_SECRET: "${AUDIT_HMAC_SECRET:-dev-super-secret-audit-hmac-key-change-in-prod}"
+      HITL_HMAC_SECRET: "${HITL_HMAC_SECRET:-dev-separate-hitl-hmac-secret-change-in-prod}"
+      AUDIT_FAIL_CLOSED: "true"
+      OTLP_STDOUT: "false"
+      JWKS_CACHE_TTL_SECS: "300"
+      JWKS_REFRESH_COOLDOWN_SECS: "10"
+      MAX_BODY_BYTES: "262144"
+      SCHEMA_VERIFY_TTL_MS: "250"
+      RUST_LOG: "warn,gateway=warn"
+    ports:
+      - "127.0.0.1:8085:8080"
     volumes:
       - ./policies:/app/policies:ro
       - ./audit-data:/app/audit-data
@@ -99,7 +145,7 @@ services:
     environment:
       BIND_ADDR: "0.0.0.0:8083"
     ports:
-      - "8083:8083"
+      - "127.0.0.1:8083:8083"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8083/health"]
       interval: 3s
@@ -126,7 +172,7 @@ services:
       OIDC_ISSUER: "http://mock-oidc:8081"
       OIDC_AUDIENCE: "agent-guard-mcp"
       REDIS_URL: "redis://:${REDIS_PASSWORD:-dev-redis-secret-change-in-prod}@redis:6379"
-      POLICY_PATH: "/app/policies/default.yaml"
+      POLICY_PATH: "/app/policies/bench.yaml"
       TOOLS_LOCK_PATH: "/app/policies/tools.lock.json"
       AUDIT_LOG_PATH: "/app/audit-data/bench-fast-audit.jsonl"
       AUDIT_HMAC_SECRET: "${AUDIT_HMAC_SECRET:-dev-super-secret-audit-hmac-key-change-in-prod}"
@@ -139,7 +185,7 @@ services:
       SCHEMA_VERIFY_TTL_MS: "250"
       RUST_LOG: "warn,gateway=warn"
     ports:
-      - "8084:8080"
+      - "127.0.0.1:8084:8080"
     volumes:
       - ./policies:/app/policies:ro
       - ./audit-data:/app/audit-data

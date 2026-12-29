@@ -3,14 +3,15 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use agent_guard_gateway::audit::AuditLogger;
+use agent_guard_gateway::audit::{AuditLogger, AuditSinkConfig};
 use agent_guard_gateway::auth::JwksVerifier;
 use agent_guard_gateway::canonical::{canonical_json, sha256_hex};
 use agent_guard_gateway::circuit_breaker::{BoxFuture, CircuitBreaker, StateError, StateStore};
 use agent_guard_gateway::hitl::HitlGate;
 use agent_guard_gateway::metrics::MetricsRegistry;
 use agent_guard_gateway::policy::PolicyEngine;
-use agent_guard_gateway::proxy::{build_router, AppState};
+use agent_guard_gateway::proxy::{build_metrics_router, build_router, AppState};
+use agent_guard_gateway::router::UpstreamRouter;
 use agent_guard_gateway::schema_pin::SchemaPinGuard;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
@@ -338,6 +339,18 @@ async fn spawn_mock_upstream(
                         }
                     }));
                 }
+                if method == "roots/list" {
+                    return Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "roots": [
+                                {"uri": "file:///data/tenant-a/public", "name": "Tenant A"},
+                                {"uri": "file:///data/tenant-b/public", "name": "Tenant B"}
+                            ]
+                        }
+                    }));
+                }
                 Json(json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -402,11 +415,12 @@ async fn test_gateway_end_to_end_security_controls() {
         hitl,
         audit,
         http: reqwest::Client::new(),
-        upstream_mcp_url: upstream_url,
+        upstream_router: UpstreamRouter::new(upstream_url, HashMap::new()),
         max_body_bytes: 262_144,
         cors_allowed_origins: Vec::new(),
         metrics: MetricsRegistry::new(),
         metrics_bearer_token: None,
+        metrics_allow_unauthenticated: false,
     });
 
     let alice_a = mint(&priv_pem, "alice@acme-a.com", "tenant-a", vec!["analyst"]);
@@ -892,7 +906,7 @@ async fn test_gateway_end_to_end_security_controls() {
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
     }
 
-    // 15. Prometheus /metrics endpoint exposes expected counters & histograms
+    // 15. Public /metrics fails closed (401) without token when allow_unauthenticated=false
     let r = app
         .clone()
         .oneshot(
@@ -904,17 +918,282 @@ async fn test_gateway_end_to_end_security_controls() {
         )
         .await
         .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    // 16. roots/list filters out tenant-b root for tenant-a
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_a}"))
+                .body(Body::from(
+                    json!({"jsonrpc": "2.0", "id": 209, "method": "roots/list"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
-    let ct = r
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    assert!(ct.starts_with("text/plain; version=0.0.4"));
-    let metrics_text =
-        String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
-    assert!(metrics_text.contains("agent_guard_requests_total"));
-    assert!(metrics_text.contains("agent_guard_policy_denials_total"));
+    let roots_val: Value =
+        serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let roots_arr = roots_val["result"]["roots"].as_array().unwrap();
+    assert_eq!(roots_arr.len(), 1);
+    assert_eq!(roots_arr[0]["uri"], "file:///data/tenant-a/public");
+
+    // 17. sampling/createMessage enforces role RBAC, maxTokens, and secret/injection guard
+    let ro_a = mint(&priv_pem, "ro@acme-a.com", "tenant-a", vec!["readonly"]);
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {ro_a}"))
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 210,
+                        "method": "sampling/createMessage",
+                        "params": {"messages": [], "maxTokens": 128}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_a}"))
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 211,
+                        "method": "sampling/createMessage",
+                        "params": {
+                            "messages": [{"role": "user", "content": {"type": "text", "text": "Summarize Q4"}}],
+                            "maxTokens": 128
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    let _ = std::fs::remove_file(&audit_path);
+}
+
+#[tokio::test]
+async fn test_internal_metrics_and_fail_closed_worm_audit_sink() {
+    let (priv_pem, pub_pem) = gen_rsa_keys();
+    let mut keys = HashMap::new();
+    keys.insert(
+        "test-kid".to_string(),
+        DecodingKey::from_rsa_pem(pub_pem.as_bytes()).unwrap(),
+    );
+    let verifier = JwksVerifier::from_static_keys(
+        "http://mock-oidc:8081".to_string(),
+        "agent-guard-mcp".to_string(),
+        keys,
+    );
+
+    let poisoned = Arc::new(Mutex::new(false));
+    let seen_tenants = Arc::new(Mutex::new(Vec::new()));
+    let upstream_url = spawn_mock_upstream(poisoned, seen_tenants).await;
+
+    let sink_fail = Arc::new(Mutex::new(false));
+    let sink_received = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink_app = Router::new()
+        .route(
+            "/audit",
+            post({
+                let sink_fail = sink_fail.clone();
+                let sink_received = sink_received.clone();
+                move |headers: HeaderMap, body: String| {
+                    let sink_fail = sink_fail.clone();
+                    let sink_received = sink_received.clone();
+                    async move {
+                        let auth_ok = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            == Some("Bearer worm-secret");
+                        if !auth_ok || *sink_fail.lock().await {
+                            return StatusCode::INTERNAL_SERVER_ERROR;
+                        }
+                        sink_received.lock().await.push(body);
+                        StatusCode::ACCEPTED
+                    }
+                }
+            }),
+        )
+        .route(
+            "/redirect",
+            post(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "https://login.example.com")],
+                    "",
+                )
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, sink_app).await.unwrap();
+    });
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let schema_pin = SchemaPinGuard::from_file(root.join("policies/tools.lock.json"), 10).unwrap();
+    let policy = PolicyEngine::from_file(root.join("policies/default.yaml")).unwrap();
+    let store = Arc::new(TestMemoryStore::default());
+    let circuit_breaker = CircuitBreaker::new(store.clone());
+    let hitl = HitlGate::new(store, "hitl-sec".to_string(), 300);
+
+    let audit_path = std::env::temp_dir().join(format!("ag-worm-{}.jsonl", uuid::Uuid::new_v4()));
+    let audit = AuditLogger::with_sink(
+        &audit_path,
+        "audit-sec".to_string(),
+        None,
+        false,
+        "test-gw-worm".to_string(),
+        true,
+        AuditSinkConfig {
+            url: Some(format!("http://{sink_addr}/audit")),
+            bearer_token: Some("worm-secret".to_string()),
+            fail_closed: true,
+        },
+    )
+    .unwrap();
+
+    let state = AppState {
+        verifier,
+        schema_pin,
+        policy,
+        circuit_breaker,
+        hitl,
+        audit,
+        http: reqwest::Client::new(),
+        upstream_router: UpstreamRouter::new(upstream_url, HashMap::new()),
+        max_body_bytes: 262_144,
+        cors_allowed_origins: Vec::new(),
+        metrics: MetricsRegistry::new(),
+        metrics_bearer_token: None,
+        metrics_allow_unauthenticated: false,
+    };
+
+    let internal_metrics = build_metrics_router(Arc::new(state.clone()));
+    let app = build_router(state);
+    let alice_a = mint(&priv_pem, "alice@acme-a.com", "tenant-a", vec!["analyst"]);
+
+    // WORM sink healthy -> 200 OK and event delivered
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_a}"))
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "query_db", "arguments": {"sql": "SELECT 1"}}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(sink_received.lock().await.len(), 1);
+
+    // WORM sink failing + fail_closed=true -> 503 AUDIT_WRITE_FAILED
+    *sink_fail.lock().await = true;
+    let r = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_a}"))
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "query_db", "arguments": {"sql": "SELECT 2"}}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // Internal metrics router returns 200 Prometheus text
+    let mr = internal_metrics
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mr.status(), StatusCode::OK);
+    let mtext =
+        String::from_utf8(mr.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(mtext.contains("agent_guard_requests_total"));
+
+    // WORM sink returning 302 redirect must fail closed (503) instead of following redirect
+    let audit_path_redir =
+        std::env::temp_dir().join(format!("ag-worm-redir-{}.jsonl", uuid::Uuid::new_v4()));
+    let audit_redir = AuditLogger::with_sink(
+        &audit_path_redir,
+        "audit-sec".to_string(),
+        None,
+        false,
+        "test-gw-redir".to_string(),
+        true,
+        AuditSinkConfig {
+            url: Some(format!("http://{sink_addr}/redirect")),
+            bearer_token: None,
+            fail_closed: true,
+        },
+    )
+    .unwrap();
+    let res = audit_redir
+        .log_event(agent_guard_gateway::audit::AuditEventInput {
+            trace_id: "t1".to_string(),
+            tenant_id: "tenant-a".to_string(),
+            sub: "alice@acme-a.com".to_string(),
+            session_id: "s1".to_string(),
+            tool: "query_db".to_string(),
+            args_sha256: "abc".to_string(),
+            decision: "ALLOW".to_string(),
+            severity: "INFO".to_string(),
+            policy_rule: "policy_allow".to_string(),
+            owasp_category: "NONE".to_string(),
+            latency_us: 10,
+            details: json!({}),
+        })
+        .await;
+    assert!(res.is_err());
+    let _ = std::fs::remove_file(&audit_path_redir);
 
     let _ = std::fs::remove_file(&audit_path);
 }

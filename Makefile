@@ -7,7 +7,7 @@ up:
 	docker compose up -d --build --wait
 
 down:
-	docker compose --profile bench-fast down -v
+	docker compose --profile bench --profile bench-fast down -v
 
 logs:
 	docker compose logs -f
@@ -27,7 +27,9 @@ demo:
 	cd control && AUDIT_HMAC_SECRET=$(AUDIT_SECRET) uv run agent-guard demo --audit-log ../audit-data/audit.jsonl
 
 bench:
-	cd control && uv run agent-guard bench
+	mkdir -p audit-data && chmod 777 audit-data
+	docker compose --profile bench up -d --build --wait gateway-bench
+	cd control && uv run agent-guard bench --gateway-url http://127.0.0.1:8085/mcp --direct-mcp-url http://127.0.0.1:8082/mcp --container-name agent-guard-gateway-bench --requests 500 --concurrency 50
 
 bench-fast:
 	mkdir -p audit-data && chmod 777 audit-data

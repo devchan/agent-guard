@@ -16,6 +16,20 @@ accepted certificate can carry any valid token.
   enforce NetworkPolicy. Do not bind the gateway to loopback in Kubernetes; the
   health probes would fail.
 
+## Metrics, routing and audit sink (v3.0.0)
+
+- **Metrics** have their own listener on port 9090 (`METRICS_BIND_ADDR`). Do not
+  proxy it: Prometheus scrapes it directly on the private network. Outside
+  Kubernetes, bind it to a private interface or `127.0.0.1:9090`. Public
+  `/metrics` is fail-closed, and this nginx config also returns 404 for it.
+- **Multi-upstream routing** (`UPSTREAM_MCP_ROUTES`) happens in the gateway.
+  Keep nginx pointed at the gateway, never at an upstream MCP server.
+- **WORM audit sink** (`AUDIT_SINK_URL`, `AUDIT_SINK_FAIL_CLOSED`) is an
+  outbound connection from the gateway, not through this proxy. The client
+  certificate requirement here does not apply to it.
+
+See [the deployment README](../README.md#v300) for chart settings.
+
 ## Test certificates
 
 For testing only. In production use your PKI, and keep the CA key off this host.

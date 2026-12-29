@@ -7,4 +7,5 @@ pub mod hitl;
 pub mod metrics;
 pub mod policy;
 pub mod proxy;
+pub mod router;
 pub mod schema_pin;

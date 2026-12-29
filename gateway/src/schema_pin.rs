@@ -67,8 +67,8 @@ struct CachedVerification {
 #[derive(Clone)]
 pub struct SchemaPinGuard {
     pinned: Arc<HashMap<String, String>>,
-    cache: Arc<RwLock<HashMap<String, CachedVerification>>>,
-    refresh_lock: Arc<Mutex<()>>,
+    cache: Arc<RwLock<HashMap<(String, String), CachedVerification>>>,
+    refresh_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     ttl: Duration,
 }
 
@@ -80,13 +80,16 @@ impl SchemaPinGuard {
         Ok(Self {
             pinned: Arc::new(pinned),
             cache: Arc::new(RwLock::new(HashMap::new())),
-            refresh_lock: Arc::new(Mutex::new(())),
+            refresh_locks: Arc::new(Mutex::new(HashMap::new())),
             ttl: Duration::from_millis(ttl_ms),
         })
     }
 
-    pub async fn lock_refresh(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.refresh_lock.lock().await
+    pub async fn lock_refresh_group(&self, group: &str) -> Arc<Mutex<()>> {
+        let mut map = self.refresh_locks.lock().await;
+        map.entry(group.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     pub fn compute_tool_digest(tool: &Value) -> Result<String, SchemaPinError> {
@@ -112,6 +115,14 @@ impl SchemaPinGuard {
     }
 
     pub async fn verify_tools_list(&self, tools: &[Value]) -> VerifiedToolCatalog {
+        self.verify_tools_list_for_group("default", tools).await
+    }
+
+    pub async fn verify_tools_list_for_group(
+        &self,
+        group: &str,
+        tools: &[Value],
+    ) -> VerifiedToolCatalog {
         let mut allowed = Vec::new();
         let mut violations = Vec::new();
         let now = Instant::now();
@@ -135,7 +146,7 @@ impl SchemaPinGuard {
                         actual_sha256: actual,
                     };
                     cache_guard.insert(
-                        name.to_string(),
+                        (group.to_string(), name.to_string()),
                         CachedVerification {
                             verified_at: now,
                             violation: Some(v.clone()),
@@ -151,7 +162,7 @@ impl SchemaPinGuard {
                         actual_sha256: actual,
                     };
                     cache_guard.insert(
-                        name.to_string(),
+                        (group.to_string(), name.to_string()),
                         CachedVerification {
                             verified_at: now,
                             violation: Some(v.clone()),
@@ -161,7 +172,7 @@ impl SchemaPinGuard {
                 }
                 Some(_) => {
                     cache_guard.insert(
-                        name.to_string(),
+                        (group.to_string(), name.to_string()),
                         CachedVerification {
                             verified_at: now,
                             violation: None,
@@ -179,11 +190,20 @@ impl SchemaPinGuard {
     }
 
     pub async fn check_cached_for_call(&self, tool_name: &str) -> Result<bool, SchemaPinError> {
+        self.check_cached_for_call_in_group("default", tool_name)
+            .await
+    }
+
+    pub async fn check_cached_for_call_in_group(
+        &self,
+        group: &str,
+        tool_name: &str,
+    ) -> Result<bool, SchemaPinError> {
         if !self.pinned.contains_key(tool_name) {
             return Err(SchemaPinError::UnpinnedTool(tool_name.to_string()));
         }
         let guard = self.cache.read().await;
-        if let Some(entry) = guard.get(tool_name) {
+        if let Some(entry) = guard.get(&(group.to_string(), tool_name.to_string())) {
             if entry.verified_at.elapsed() <= self.ttl {
                 if let Some(v) = &entry.violation {
                     return Err(SchemaPinError::RugPullDetected {

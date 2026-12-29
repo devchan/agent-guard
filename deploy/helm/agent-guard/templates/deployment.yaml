@@ -57,9 +57,40 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
           env:
             - name: BIND_ADDR
               value: "0.0.0.0:8080"
+            {{- if not (hasSuffix (printf ":%d" (int .Values.metrics.port)) .Values.metrics.bindAddr) }}
+            {{- fail "metrics.bindAddr must end in :<metrics.port>" }}
+            {{- end }}
+            - name: METRICS_BIND_ADDR
+              value: {{ .Values.metrics.bindAddr | quote }}
+            - name: METRICS_ALLOW_UNAUTHENTICATED
+              value: {{ .Values.metrics.allowUnauthenticated | quote }}
+            {{- with .Values.upstreamMcpRoutes }}
+            - name: UPSTREAM_MCP_ROUTES
+              value: {{ toJson . | quote }}
+            {{- end }}
+            {{- if and .Values.auditSink.failClosed (not .Values.auditSink.url) }}
+            {{- fail "auditSink.failClosed=true requires auditSink.url" }}
+            {{- end }}
+            {{- with .Values.auditSink.url }}
+            - name: AUDIT_SINK_URL
+              value: {{ . | quote }}
+            {{- end }}
+            - name: AUDIT_SINK_FAIL_CLOSED
+              value: {{ .Values.auditSink.failClosed | quote }}
+            {{- with .Values.auditSink.bearerTokenSecretKey }}
+            - name: AUDIT_SINK_BEARER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "agent-guard.secretName" $ }}
+                  key: {{ . }}
+                  optional: true
+            {{- end }}
             - name: UPSTREAM_MCP_URL
               value: {{ required "config.upstreamMcpUrl is required" .Values.config.upstreamMcpUrl | quote }}
             - name: OIDC_JWKS_URL

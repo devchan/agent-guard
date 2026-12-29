@@ -16,8 +16,9 @@ imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
 
-# Name of a Secret in the release namespace with exactly these keys:
+# Name of a Secret in the release namespace with these keys:
 #   AUDIT_HMAC_SECRET, HITL_HMAC_SECRET, REDIS_URL, METRICS_BEARER_TOKEN
+# and optionally the one named by auditSink.bearerTokenSecretKey.
 # REDIS_URL must be redis://, not rediss://: the gateway is built without Redis TLS.
 existingSecret: "agent-guard-secrets"
 
@@ -41,6 +42,28 @@ config:
   # Also emits audit events (including the token subject) to stdout.
   otlpStdout: false
   rustLog: info
+
+# Dedicated internal metrics listener. Never route it through a public ingress.
+metrics:
+  port: 9090
+  # Must end in ":<port>" above; the chart refuses to render otherwise.
+  bindAddr: "0.0.0.0:9090"
+  # Keep false: true serves metrics without the bearer token.
+  allowUnauthenticated: false
+
+# Multi-upstream routes, passed JSON-encoded as UPSTREAM_MCP_ROUTES. Empty
+# means only config.upstreamMcpUrl. Each destination also needs a
+# networkPolicy.egress rule. Do not put credentials in URLs.
+upstreamMcpRoutes: {}
+
+# Centralized WORM audit sink, in addition to the local audit log.
+auditSink:
+  # Empty disables the sink. Add a networkPolicy.egress.extra rule for it.
+  url: ""
+  # Reject tool calls when the sink cannot accept the record. Requires url.
+  failClosed: false
+  # Key in existingSecret sent as AUDIT_SINK_BEARER_TOKEN. The key is optional.
+  bearerTokenSecretKey: "AUDIT_SINK_BEARER_TOKEN"
 
 # Extra env entries, e.g. JWKS_CACHE_TTL_SECS or SCHEMA_VERIFY_TTL_MS.
 extraEnv: []
@@ -96,7 +119,7 @@ autoscaling:
   scaleDownStabilizationSeconds: 300
 
 # Requires the Prometheus Operator CRDs (monitoring.coreos.com/v1).
-# Scrapes GET /metrics using Authorization: Bearer <METRICS_BEARER_TOKEN>.
+# Scrapes GET /metrics on the "metrics" port using Authorization: Bearer <METRICS_BEARER_TOKEN>.
 serviceMonitor:
   enabled: false
   # Labels your Prometheus uses to select ServiceMonitors, e.g. {release: prometheus}
@@ -110,9 +133,19 @@ networkPolicy:
   enabled: true
   ingress:
     # Who may reach port 8080. Default: any pod in the release namespace.
-    # Add your ingress controller / mTLS proxy / Prometheus here. [] denies all.
+    # Add your ingress controller / mTLS proxy here. [] denies all.
     from:
       - podSelector: {}
+  metricsIngress:
+    # Who may reach metrics.port. Match your Prometheus namespace and pod
+    # labels. Both selectors in one entry must match. [] denies all.
+    from:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: monitoring
+        podSelector:
+          matchLabels:
+            app.kubernetes.io/name: prometheus
   # A rule whose "to" list is empty is omitted (that traffic is then denied).
   # Ports are the destination POD ports, not Service ports.
   egress:

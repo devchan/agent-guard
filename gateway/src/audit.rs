@@ -57,6 +57,13 @@ struct AuditState {
     next_seq: u64,
 }
 
+#[derive(Clone, Default)]
+pub struct AuditSinkConfig {
+    pub url: Option<String>,
+    pub bearer_token: Option<String>,
+    pub fail_closed: bool,
+}
+
 #[derive(Clone)]
 pub struct AuditLogger {
     state: Arc<Mutex<AuditState>>,
@@ -64,6 +71,7 @@ pub struct AuditLogger {
     instance_id: Arc<String>,
     otlp_endpoint: Option<String>,
     otlp_stdout: bool,
+    sink: AuditSinkConfig,
     http: reqwest::Client,
     fail_closed: bool,
 }
@@ -76,6 +84,26 @@ impl AuditLogger {
         otlp_stdout: bool,
         instance_id: String,
         fail_closed: bool,
+    ) -> std::io::Result<Self> {
+        Self::with_sink(
+            path,
+            hmac_secret,
+            otlp_endpoint,
+            otlp_stdout,
+            instance_id,
+            fail_closed,
+            AuditSinkConfig::default(),
+        )
+    }
+
+    pub fn with_sink(
+        path: impl AsRef<Path>,
+        hmac_secret: String,
+        otlp_endpoint: Option<String>,
+        otlp_stdout: bool,
+        instance_id: String,
+        fail_closed: bool,
+        sink: AuditSinkConfig,
     ) -> std::io::Result<Self> {
         let path_buf = path.as_ref().to_path_buf();
         if let Some(parent) = path_buf.parent() {
@@ -91,6 +119,14 @@ impl AuditLogger {
             .append(true)
             .open(&path_buf)?;
 
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(3))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| {
+                std::io::Error::other(format!("failed to build audit HTTP client: {e}"))
+            })?;
+
         Ok(Self {
             state: Arc::new(Mutex::new(AuditState {
                 path: path_buf,
@@ -102,16 +138,18 @@ impl AuditLogger {
             instance_id: Arc::new(instance_id),
             otlp_endpoint,
             otlp_stdout,
-            http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(2))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+            sink,
+            http,
             fail_closed,
         })
     }
 
     pub fn is_fail_closed(&self) -> bool {
         self.fail_closed
+    }
+
+    pub fn is_any_fail_closed(&self) -> bool {
+        self.fail_closed || (self.sink.url.is_some() && self.sink.fail_closed)
     }
 
     pub async fn log_event(&self, input: AuditEventInput) -> Result<(), String> {
@@ -121,75 +159,112 @@ impl AuditLogger {
         let secret = self.hmac_secret.clone();
         let instance_id = self.instance_id.clone();
 
-        let rec = tokio::task::spawn_blocking(move || -> Result<Option<AuditRecord>, String> {
-            let mut guard = state
-                .lock()
-                .map_err(|_| "audit mutex poisoned".to_string())?;
-            let seq = guard.next_seq;
-            let unsigned = json!({
-                "seq": seq,
-                "instance_id": instance_id.as_str(),
-                "event_id": event_id,
-                "timestamp": timestamp,
-                "trace_id": input.trace_id,
-                "tenant_id": input.tenant_id,
-                "sub": input.sub,
-                "session_id": input.session_id,
-                "tool": input.tool,
-                "args_sha256": input.args_sha256,
-                "decision": input.decision,
-                "severity": input.severity,
-                "policy_rule": input.policy_rule,
-                "owasp_category": input.owasp_category,
-                "latency_us": input.latency_us,
-                "details": input.details,
-                "prev_hash": guard.prev_hash,
-            });
+        let (full_canon, rec) = tokio::task::spawn_blocking(
+            move || -> Result<(String, Option<AuditRecord>), String> {
+                let mut guard = state
+                    .lock()
+                    .map_err(|_| "audit mutex poisoned".to_string())?;
+                let seq = guard.next_seq;
+                let unsigned = json!({
+                    "seq": seq,
+                    "instance_id": instance_id.as_str(),
+                    "event_id": event_id,
+                    "timestamp": timestamp,
+                    "trace_id": input.trace_id,
+                    "tenant_id": input.tenant_id,
+                    "sub": input.sub,
+                    "session_id": input.session_id,
+                    "tool": input.tool,
+                    "args_sha256": input.args_sha256,
+                    "decision": input.decision,
+                    "severity": input.severity,
+                    "policy_rule": input.policy_rule,
+                    "owasp_category": input.owasp_category,
+                    "latency_us": input.latency_us,
+                    "details": input.details,
+                    "prev_hash": guard.prev_hash,
+                });
 
-            let unsigned_canon = canonical_json(&unsigned);
-            let mut mac = HmacSha256::new_from_slice(&secret).expect("HMAC accepts any key size");
-            mac.update(unsigned_canon.as_bytes());
-            let entry_hmac = hex::encode(mac.finalize().into_bytes());
+                let unsigned_canon = canonical_json(&unsigned);
+                let mut mac =
+                    HmacSha256::new_from_slice(&secret).expect("HMAC accepts any key size");
+                mac.update(unsigned_canon.as_bytes());
+                let entry_hmac = hex::encode(mac.finalize().into_bytes());
 
-            let full_val = {
-                let mut m = unsigned.as_object().cloned().unwrap_or_default();
-                m.insert("entry_hmac".to_string(), Value::String(entry_hmac.clone()));
-                Value::Object(m)
-            };
-            let full_canon = canonical_json(&full_val);
-            let next_hash = sha256_hex(full_canon.as_bytes());
+                let full_val = {
+                    let mut m = unsigned.as_object().cloned().unwrap_or_default();
+                    m.insert("entry_hmac".to_string(), Value::String(entry_hmac.clone()));
+                    Value::Object(m)
+                };
+                let full_canon = canonical_json(&full_val);
+                let next_hash = sha256_hex(full_canon.as_bytes());
 
-            if guard.writer.is_none() {
-                let file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&guard.path)
-                    .map_err(|e| format!("failed to open audit log: {e}"))?;
-                guard.writer = Some(BufWriter::new(file));
-            }
+                if guard.writer.is_none() {
+                    let file = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&guard.path)
+                        .map_err(|e| format!("failed to open audit log: {e}"))?;
+                    guard.writer = Some(BufWriter::new(file));
+                }
 
-            let write_res = (|| -> std::io::Result<()> {
-                let w = guard.writer.as_mut().expect("writer initialized");
-                writeln!(w, "{full_canon}")?;
-                w.flush()?;
-                Ok(())
-            })();
+                let write_res = (|| -> std::io::Result<()> {
+                    let w = guard.writer.as_mut().expect("writer initialized");
+                    writeln!(w, "{full_canon}")?;
+                    w.flush()?;
+                    Ok(())
+                })();
 
-            if let Err(err) = write_res {
-                guard.writer = None;
-                return Err(format!("failed to write audit log: {err}"));
-            }
+                if let Err(err) = write_res {
+                    guard.writer = None;
+                    return Err(format!("failed to write audit log: {err}"));
+                }
 
-            guard.prev_hash = next_hash;
-            guard.next_seq = seq + 1;
+                guard.prev_hash = next_hash;
+                guard.next_seq = seq + 1;
 
-            Ok(serde_json::from_value::<AuditRecord>(full_val).ok())
-        })
+                Ok((
+                    full_canon,
+                    serde_json::from_value::<AuditRecord>(full_val).ok(),
+                ))
+            },
+        )
         .await
         .map_err(|e| format!("audit blocking task failed: {e}"))??;
 
-        if let Some(rec) = rec {
-            self.emit_otlp(&rec);
+        if let Some(rec) = &rec {
+            self.emit_otlp(rec);
+            if let Some(sink_url) = &self.sink.url {
+                let mut req = self
+                    .http
+                    .post(sink_url)
+                    .header("Content-Type", "application/json")
+                    .header("X-Agent-Guard-Instance-Id", &rec.instance_id)
+                    .header("X-Agent-Guard-Entry-Seq", rec.seq.to_string())
+                    .header("X-Agent-Guard-Entry-HMAC", &rec.entry_hmac)
+                    .body(full_canon);
+                if let Some(tok) = &self.sink.bearer_token {
+                    req = req.bearer_auth(tok);
+                }
+                if self.sink.fail_closed {
+                    let resp = req
+                        .send()
+                        .await
+                        .map_err(|e| format!("WORM audit sink unreachable: {e}"))?;
+                    if !resp.status().is_success() {
+                        return Err(format!(
+                            "WORM audit sink rejected entry with status {}",
+                            resp.status()
+                        ));
+                    }
+                } else {
+                    tokio::spawn(async move {
+                        if let Err(e) = req.send().await {
+                            tracing::warn!(error = %e, "async WORM audit sink delivery failed");
+                        }
+                    });
+                }
+            }
         }
         Ok(())
     }

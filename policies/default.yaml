@@ -9,32 +9,41 @@ defaults:
   session_token_budget: 10000
   subject_token_budget: 30000
   hitl_ttl_seconds: 300
+  max_sampling_tokens: 1024
+
+upstreams: {}
 
 tools:
   query_db:
     risk: low
     estimated_tokens: 200
     inspector: sql_readonly
+    upstream: default
   read_file:
     risk: low
     estimated_tokens: 150
     inspector: path_jailed
+    upstream: default
   fetch_inbox:
     risk: low
     estimated_tokens: 150
     inspector: none
+    upstream: default
   send_email:
     risk: high
     estimated_tokens: 300
     inspector: outbound_email
+    upstream: default
   initiate_payment:
     risk: high
     estimated_tokens: 500
     inspector: outbound_exfil
+    upstream: default
   delete_record:
     risk: high
     estimated_tokens: 300
     inspector: none
+    upstream: default
 
 tenants:
   tenant-a:
@@ -62,6 +71,7 @@ tenants:
           - file:///data/tenant-a/public
         allowed_prompts:
           - summarize_sales
+        allow_sampling: false
       analyst:
         allowed_tools:
           - query_db
@@ -76,12 +86,14 @@ tenants:
         allowed_prompts:
           - summarize_sales
           - compliance_brief
+        allow_sampling: true
       approver:
         allowed_tools:
           - query_db
           - read_file
         allowed_resource_uri_prefixes:
           - file:///data/tenant-a/public
+        allow_sampling: false
         can_approve_hitl: true
 
   tenant-b:
@@ -107,34 +119,9 @@ tenants:
           - file:///data/tenant-b/public
         allowed_prompts:
           - summarize_sales
+        allow_sampling: false
       approver:
         allowed_tools:
           - query_db
+        allow_sampling: false
         can_approve_hitl: true
-
-  tenant-bench:
-    rate_limit_per_minute: 100000
-    subject_rate_limit_per_minute: 100000
-    loop_detection_threshold: 100000
-    session_token_budget: 100000000
-    subject_token_budget: 100000000
-    allowed_path_prefixes:
-      - /data/tenant-bench/public
-    allowed_resource_uri_prefixes:
-      - file:///data/tenant-bench/public
-    allowed_prompts:
-      - summarize_sales
-    allowed_email_domains:
-      - bench.local
-    allowed_sql_tables:
-      - sales
-    roles:
-      analyst:
-        allowed_tools:
-          - query_db
-          - read_file
-          - fetch_inbox
-        allowed_resource_uri_prefixes:
-          - file:///data/tenant-bench/public
-        allowed_prompts:
-          - summarize_sales

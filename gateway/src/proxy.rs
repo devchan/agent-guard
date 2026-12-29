@@ -20,6 +20,7 @@ use crate::circuit_breaker::{CircuitBreaker, CircuitLimits, StateError};
 use crate::hitl::{HitlError, HitlGate};
 use crate::metrics::MetricsRegistry;
 use crate::policy::PolicyEngine;
+use crate::router::UpstreamRouter;
 use crate::schema_pin::SchemaPinGuard;
 
 #[derive(Clone)]
@@ -31,11 +32,12 @@ pub struct AppState {
     pub hitl: HitlGate,
     pub audit: AuditLogger,
     pub http: reqwest::Client,
-    pub upstream_mcp_url: String,
+    pub upstream_router: UpstreamRouter,
     pub max_body_bytes: usize,
     pub cors_allowed_origins: Vec<String>,
     pub metrics: MetricsRegistry,
     pub metrics_bearer_token: Option<String>,
+    pub metrics_allow_unauthenticated: bool,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -47,7 +49,7 @@ pub fn build_router(state: AppState) -> Router {
 
     let router = Router::new()
         .route("/health", get(health_handler))
-        .route("/metrics", get(metrics_handler))
+        .route("/metrics", get(public_metrics_handler))
         .route("/mcp", post(mcp_post_handler).get(mcp_sse_get_handler))
         .route("/v1/approvals/:id", get(get_approval_handler))
         .route("/v1/approvals/:id/approve", post(approve_handler))
@@ -61,6 +63,13 @@ pub fn build_router(state: AppState) -> Router {
     };
 
     router.with_state(Arc::new(state))
+}
+
+pub fn build_metrics_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/health", get(health_handler))
+        .route("/metrics", get(internal_metrics_handler))
+        .with_state(state)
 }
 
 async fn health_handler() -> impl IntoResponse {
@@ -77,7 +86,46 @@ fn constant_time_token_eq(provided: &str, expected: &str) -> bool {
     diff == 0
 }
 
-async fn metrics_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+async fn public_metrics_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(expected) = &state.metrics_bearer_token {
+        let provided = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .map(str::trim)
+            .unwrap_or("");
+        if !constant_time_token_eq(provided, expected) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "unauthorized"})),
+            )
+                .into_response();
+        }
+    } else if !state.metrics_allow_unauthenticated {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "metrics_auth_required"})),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        state.metrics.render_prometheus(),
+    )
+        .into_response()
+}
+
+async fn internal_metrics_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
     if let Some(expected) = &state.metrics_bearer_token {
         let provided = headers
             .get(header::AUTHORIZATION)
@@ -237,47 +285,6 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
         }
     };
 
-    if session_id != "ephemeral" {
-        if let Err(err) = state
-            .circuit_breaker
-            .verify_or_bind_session(&session_id, &auth.tenant_id, &auth.sub, "default")
-            .await
-        {
-            let (status, rule) = match &err {
-                StateError::SessionBindingMismatch { .. } => {
-                    (StatusCode::FORBIDDEN, "session_tenant_mismatch")
-                }
-                _ => (StatusCode::SERVICE_UNAVAILABLE, "state_store_unavailable"),
-            };
-            let _ = record_audit(
-                &state,
-                &trace_id,
-                &auth.tenant_id,
-                &auth.sub,
-                &session_id,
-                "mcp_session",
-                "",
-                "DENY",
-                "HIGH",
-                rule,
-                "MCP07",
-                started,
-                json!({"reason": err.to_string()}),
-            )
-            .await;
-            return (
-                status,
-                Json(jsonrpc_error(
-                    Value::Null,
-                    -32003,
-                    "SESSION_BINDING_FAILED",
-                    json!({"detail": err.to_string(), "owasp": "MCP07"}),
-                )),
-            )
-                .into_response();
-        }
-    }
-
     let raw_bytes = match read_bounded_body(body, state.max_body_bytes).await {
         Ok(b) => b,
         Err((status, msg)) => {
@@ -350,14 +357,32 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
         "resources/read",
         "prompts/list",
         "prompts/get",
+        "roots/list",
+        "sampling/createMessage",
     ];
     if !ALLOWED_METHODS.contains(&method) {
         state
             .metrics
-            .record_request(method, "deny", started.elapsed().as_secs_f64());
+            .record_request("other", "deny", started.elapsed().as_secs_f64());
         state
             .metrics
             .record_policy_denial("method_not_allowed", "MCP02");
+        let _ = record_audit(
+            &state,
+            &trace_id,
+            &auth.tenant_id,
+            &auth.sub,
+            &session_id,
+            "other",
+            "",
+            "DENY",
+            "MEDIUM",
+            "method_not_allowed",
+            "MCP02",
+            started,
+            json!({"method": method.chars().take(64).collect::<String>()}),
+        )
+        .await;
         return (
             StatusCode::FORBIDDEN,
             Json(jsonrpc_error(
@@ -370,6 +395,94 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
             .into_response();
     }
     let params = rpc.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    let upstream_group = if method == "tools/call" {
+        let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        state.policy.tool_upstream_group(tool_name)
+    } else {
+        "default"
+    };
+
+    let (resolved_group, upstream_url) = match state.upstream_router.resolve_strict(upstream_group)
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            state
+                .metrics
+                .record_request(method, "error", started.elapsed().as_secs_f64());
+            let _ = record_audit(
+                &state,
+                &trace_id,
+                &auth.tenant_id,
+                &auth.sub,
+                &session_id,
+                method,
+                "",
+                "DENY",
+                "HIGH",
+                "unknown_upstream_group",
+                "MCP09",
+                started,
+                json!({"reason": err}),
+            )
+            .await;
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(jsonrpc_error(
+                    rpc_id,
+                    -32002,
+                    "UPSTREAM_GROUP_UNKNOWN",
+                    json!({"detail": err, "owasp": "MCP09"}),
+                )),
+            )
+                .into_response();
+        }
+    };
+
+    if session_id != "ephemeral" {
+        if let Err(err) = state
+            .circuit_breaker
+            .verify_or_bind_session(&session_id, &auth.tenant_id, &auth.sub, "default")
+            .await
+        {
+            let (status, rule) = match &err {
+                StateError::SessionBindingMismatch { .. } => {
+                    (StatusCode::FORBIDDEN, "session_tenant_mismatch")
+                }
+                _ => (StatusCode::SERVICE_UNAVAILABLE, "state_store_unavailable"),
+            };
+            state
+                .metrics
+                .record_request(method, "deny", started.elapsed().as_secs_f64());
+            state.metrics.record_policy_denial(rule, "MCP07");
+            let _ = record_audit(
+                &state,
+                &trace_id,
+                &auth.tenant_id,
+                &auth.sub,
+                &session_id,
+                "mcp_session",
+                "",
+                "DENY",
+                "HIGH",
+                rule,
+                "MCP07",
+                started,
+                json!({"reason": err.to_string(), "upstream_group": resolved_group}),
+            )
+            .await;
+            return (
+                status,
+                Json(jsonrpc_error(
+                    Value::Null,
+                    -32003,
+                    "SESSION_BINDING_FAILED",
+                    json!({"detail": err.to_string(), "owasp": "MCP07"}),
+                )),
+            )
+                .into_response();
+        }
+    }
 
     if method == "resources/read" {
         let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
@@ -496,7 +609,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
         )
         .await
         {
-            if state.audit.is_fail_closed() {
+            if state.audit.is_any_fail_closed() {
                 state
                     .metrics
                     .record_request(method, "error", started.elapsed().as_secs_f64());
@@ -643,7 +756,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
         )
         .await
         {
-            if state.audit.is_fail_closed() {
+            if state.audit.is_any_fail_closed() {
                 state
                     .metrics
                     .record_request(method, "error", started.elapsed().as_secs_f64());
@@ -659,7 +772,149 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
                     .into_response();
             }
         }
-    } else if matches!(method, "tools/list" | "resources/list" | "prompts/list") {
+    } else if method == "sampling/createMessage" {
+        let args_sha = sha256_hex(canonical_json(&params).as_bytes());
+        let decision = state.policy.evaluate_sampling_create(&auth, &params);
+        if !decision.allowed {
+            state
+                .metrics
+                .record_request(method, "deny", started.elapsed().as_secs_f64());
+            state
+                .metrics
+                .record_policy_denial(&decision.rule, &decision.owasp_category);
+            let _ = record_audit(
+                &state,
+                &trace_id,
+                &auth.tenant_id,
+                &auth.sub,
+                &session_id,
+                "sampling/createMessage",
+                &args_sha,
+                "DENY",
+                "HIGH",
+                &decision.rule,
+                &decision.owasp_category,
+                started,
+                json!({"reason": decision.reason}),
+            )
+            .await;
+            return (
+                StatusCode::FORBIDDEN,
+                Json(jsonrpc_error(
+                    rpc_id,
+                    -32003,
+                    "POLICY_DENIED",
+                    json!({
+                        "rule": decision.rule,
+                        "owasp": decision.owasp_category,
+                        "detail": decision.reason,
+                        "tenant_id": auth.tenant_id,
+                    }),
+                )),
+            )
+                .into_response();
+        }
+
+        let (rl_limit, loop_thresh, budget) = state.policy.tenant_limits(&auth.tenant_id);
+        let (sub_rl_limit, sub_budget) = state.policy.tenant_subject_limits(&auth.tenant_id);
+        if let Err(err) = state
+            .circuit_breaker
+            .check_all(
+                &auth.tenant_id,
+                &auth.sub,
+                &session_id,
+                "sampling/createMessage",
+                &params,
+                CircuitLimits {
+                    rate_limit_per_min: rl_limit,
+                    subject_rate_limit_per_min: sub_rl_limit,
+                    loop_threshold: loop_thresh,
+                    token_budget: budget,
+                    subject_token_budget: sub_budget,
+                    estimated_tokens: decision.estimated_tokens,
+                },
+            )
+            .await
+        {
+            let (status, rule) = match &err {
+                StateError::RateLimitExceeded { .. } => {
+                    (StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded")
+                }
+                StateError::LoopDetected { .. } => (StatusCode::TOO_MANY_REQUESTS, "loop_detected"),
+                StateError::BudgetExceeded { .. } => {
+                    (StatusCode::TOO_MANY_REQUESTS, "token_budget_exceeded")
+                }
+                _ => (StatusCode::SERVICE_UNAVAILABLE, "state_store_unavailable"),
+            };
+            state
+                .metrics
+                .record_request(method, "deny", started.elapsed().as_secs_f64());
+            state.metrics.record_policy_denial(rule, "LLM10");
+            let _ = record_audit(
+                &state,
+                &trace_id,
+                &auth.tenant_id,
+                &auth.sub,
+                &session_id,
+                "sampling/createMessage",
+                &args_sha,
+                "DENY",
+                "HIGH",
+                rule,
+                "LLM10",
+                started,
+                json!({"reason": err.to_string()}),
+            )
+            .await;
+            return (
+                status,
+                Json(jsonrpc_error(
+                    rpc_id,
+                    -32004,
+                    "CIRCUIT_BREAKER_TRIPPED",
+                    json!({"rule": rule, "detail": err.to_string(), "owasp": "LLM10"}),
+                )),
+            )
+                .into_response();
+        }
+
+        if let Err(err) = record_audit(
+            &state,
+            &trace_id,
+            &auth.tenant_id,
+            &auth.sub,
+            &session_id,
+            "sampling/createMessage",
+            &args_sha,
+            "ALLOW",
+            "INFO",
+            "sampling_allow",
+            "NONE",
+            started,
+            json!({"method": "sampling/createMessage", "max_tokens": decision.estimated_tokens}),
+        )
+        .await
+        {
+            if state.audit.is_any_fail_closed() {
+                state
+                    .metrics
+                    .record_request(method, "error", started.elapsed().as_secs_f64());
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(jsonrpc_error(
+                        rpc_id,
+                        -32099,
+                        "AUDIT_WRITE_FAILED",
+                        json!({"detail": err}),
+                    )),
+                )
+                    .into_response();
+            }
+        }
+    } else if matches!(
+        method,
+        "tools/list" | "resources/list" | "prompts/list" | "roots/list"
+    ) {
         let (rl_limit, loop_thresh, budget) = state.policy.tenant_limits(&auth.tenant_id);
         let (sub_rl_limit, sub_budget) = state.policy.tenant_subject_limits(&auth.tenant_id);
         let list_args = json!({});
@@ -717,44 +972,100 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
             .unwrap_or_else(|| json!({}));
         let args_sha = sha256_hex(canonical_json(&args).as_bytes());
 
-        match state.schema_pin.check_cached_for_call(tool_name).await {
+        let decision = state.policy.evaluate_tool_call(&auth, tool_name, &args);
+        if !decision.allowed {
+            state
+                .metrics
+                .record_request(method, "deny", started.elapsed().as_secs_f64());
+            state
+                .metrics
+                .record_policy_denial(&decision.rule, &decision.owasp_category);
+            if let Err(e) = record_audit(
+                &state,
+                &trace_id,
+                &auth.tenant_id,
+                &auth.sub,
+                &session_id,
+                tool_name,
+                &args_sha,
+                "DENY",
+                "HIGH",
+                &decision.rule,
+                &decision.owasp_category,
+                started,
+                json!({"reason": decision.reason, "upstream_group": resolved_group}),
+            )
+            .await
+            {
+                tracing::warn!(error = %e, "audit log write failed on tools/call DENY");
+            }
+            return (
+                StatusCode::FORBIDDEN,
+                Json(jsonrpc_error(
+                    rpc_id,
+                    -32003,
+                    "POLICY_DENIED",
+                    json!({
+                        "rule": decision.rule,
+                        "owasp": decision.owasp_category,
+                        "detail": decision.reason,
+                        "tenant_id": auth.tenant_id,
+                    }),
+                )),
+            )
+                .into_response();
+        }
+
+        match state
+            .schema_pin
+            .check_cached_for_call_in_group(resolved_group, tool_name)
+            .await
+        {
             Ok(true) => {}
             Ok(false) => {
-                let _refresh_guard = state.schema_pin.lock_refresh().await;
-                match state.schema_pin.check_cached_for_call(tool_name).await {
+                let group_lock = state.schema_pin.lock_refresh_group(resolved_group).await;
+                let _refresh_guard = group_lock.lock().await;
+                match state
+                    .schema_pin
+                    .check_cached_for_call_in_group(resolved_group, tool_name)
+                    .await
+                {
                     Ok(true) => {}
                     Ok(false) => {
-                        let verified = match refresh_and_verify_upstream(&state).await {
-                            Ok(v) => v,
-                            Err(err) => {
-                                let _ = record_audit(
-                                    &state,
-                                    &trace_id,
-                                    &auth.tenant_id,
-                                    &auth.sub,
-                                    &session_id,
-                                    tool_name,
-                                    &args_sha,
-                                    "DENY",
-                                    "HIGH",
-                                    "schema_pin_verify_failed",
-                                    "MCP03",
-                                    started,
-                                    json!({"reason": err}),
-                                )
-                                .await;
-                                return (
-                                    StatusCode::BAD_GATEWAY,
-                                    Json(jsonrpc_error(
-                                        rpc_id,
-                                        -32003,
-                                        "SCHEMA_PIN_VERIFY_FAILED",
-                                        json!({"detail": err, "owasp": "MCP03"}),
-                                    )),
-                                )
-                                    .into_response();
-                            }
-                        };
+                        let verified =
+                            match refresh_and_verify_upstream(&state, resolved_group, upstream_url)
+                                .await
+                            {
+                                Ok(v) => v,
+                                Err(err) => {
+                                    let _ = record_audit(
+                                        &state,
+                                        &trace_id,
+                                        &auth.tenant_id,
+                                        &auth.sub,
+                                        &session_id,
+                                        tool_name,
+                                        &args_sha,
+                                        "DENY",
+                                        "HIGH",
+                                        "schema_pin_verify_failed",
+                                        "MCP03",
+                                        started,
+                                        json!({"reason": err}),
+                                    )
+                                    .await;
+                                    return (
+                                        StatusCode::BAD_GATEWAY,
+                                        Json(jsonrpc_error(
+                                            rpc_id,
+                                            -32003,
+                                            "SCHEMA_PIN_VERIFY_FAILED",
+                                            json!({"detail": err, "owasp": "MCP03"}),
+                                        )),
+                                    )
+                                        .into_response();
+                                }
+                            };
                         let is_allowed = verified
                             .allowed_tools
                             .iter()
@@ -872,47 +1183,6 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
             }
         }
 
-        let decision = state.policy.evaluate_tool_call(&auth, tool_name, &args);
-        if !decision.allowed {
-            state
-                .metrics
-                .record_request(method, "deny", started.elapsed().as_secs_f64());
-            state
-                .metrics
-                .record_policy_denial(&decision.rule, &decision.owasp_category);
-            let _ = record_audit(
-                &state,
-                &trace_id,
-                &auth.tenant_id,
-                &auth.sub,
-                &session_id,
-                tool_name,
-                &args_sha,
-                "DENY",
-                "HIGH",
-                &decision.rule,
-                &decision.owasp_category,
-                started,
-                json!({"reason": decision.reason}),
-            )
-            .await;
-            return (
-                StatusCode::FORBIDDEN,
-                Json(jsonrpc_error(
-                    rpc_id,
-                    -32003,
-                    "POLICY_DENIED",
-                    json!({
-                        "rule": decision.rule,
-                        "owasp": decision.owasp_category,
-                        "detail": decision.reason,
-                        "tenant_id": auth.tenant_id,
-                    }),
-                )),
-            )
-                .into_response();
-        }
-
         let (rl_limit, loop_thresh, budget) = state.policy.tenant_limits(&auth.tenant_id);
         let (sub_rl_limit, sub_budget) = state.policy.tenant_subject_limits(&auth.tenant_id);
         if let Err(err) = state
@@ -978,7 +1248,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
 
         if state.policy.is_high_risk(tool_name) {
             let payload_sha = sha256_hex(
-                canonical_json(&json!({"tool": tool_name, "arguments": args})).as_bytes(),
+                canonical_json(&json!({"upstream_group": resolved_group, "tool": tool_name, "arguments": args})).as_bytes(),
             );
             let approval_hdr = parts
                 .headers
@@ -1007,7 +1277,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
                                 "pending_approval",
                                 started.elapsed().as_secs_f64(),
                             );
-                            let _ = record_audit(
+                            if let Err(err) = record_audit(
                                 &state,
                                 &trace_id,
                                 &auth.tenant_id,
@@ -1020,9 +1290,23 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
                                 "hitl_gate_required",
                                 "MCP02",
                                 started,
-                                json!({"approval_id": rec.approval_id}),
+                                json!({"approval_id": rec.approval_id, "upstream_group": resolved_group}),
                             )
-                            .await;
+                            .await
+                            {
+                                if state.audit.is_any_fail_closed() {
+                                    return (
+                                        StatusCode::SERVICE_UNAVAILABLE,
+                                        Json(jsonrpc_error(
+                                            rpc_id,
+                                            -32099,
+                                            "AUDIT_WRITE_FAILED",
+                                            json!({"detail": err}),
+                                        )),
+                                    )
+                                        .into_response();
+                                }
+                            }
                             return (
                                 StatusCode::ACCEPTED,
                                 Json(jsonrpc_error(
@@ -1113,11 +1397,11 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
             "policy_allow",
             "NONE",
             started,
-            json!({"method": "tools/call"}),
+            json!({"method": "tools/call", "upstream_group": resolved_group}),
         )
         .await
         {
-            if state.audit.is_fail_closed() {
+            if state.audit.is_any_fail_closed() {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     Json(jsonrpc_error(
@@ -1137,7 +1421,10 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json");
-    let upstream_accept = if matches!(method, "tools/list" | "resources/list" | "prompts/list") {
+    let upstream_accept = if matches!(
+        method,
+        "tools/list" | "resources/list" | "prompts/list" | "roots/list"
+    ) {
         "application/json"
     } else {
         client_accept
@@ -1147,7 +1434,7 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
 
     let upstream_resp = match state
         .http
-        .post(&state.upstream_mcp_url)
+        .post(upstream_url)
         .header(header::ACCEPT, upstream_accept)
         .header(header::CONTENT_TYPE, "application/json")
         .header("X-Agent-Guard-Tenant-Id", &auth.tenant_id)
@@ -1229,7 +1516,10 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
                 .into_response();
         };
 
-        let verified = state.schema_pin.verify_tools_list(&tools).await;
+        let verified = state
+            .schema_pin
+            .verify_tools_list_for_group(resolved_group, &tools)
+            .await;
         if !verified.violations.is_empty() {
             state
                 .metrics
@@ -1426,6 +1716,132 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
         return (status, Json(parsed)).into_response();
     }
 
+    if method == "roots/list" {
+        let Ok(mut parsed) = serde_json::from_slice::<Value>(&resp_bytes) else {
+            state
+                .metrics
+                .record_request(method, "error", started.elapsed().as_secs_f64());
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(jsonrpc_error(
+                    rpc_id,
+                    -32003,
+                    "ROOTS_LIST_UNVERIFIABLE",
+                    json!({"detail": "upstream roots/list did not return valid JSON", "owasp": "MCP10"}),
+                )),
+            )
+                .into_response();
+        };
+        let Some(roots) = parsed
+            .get("result")
+            .and_then(|r| r.get("roots"))
+            .and_then(|t| t.as_array())
+            .cloned()
+        else {
+            state
+                .metrics
+                .record_request(method, "error", started.elapsed().as_secs_f64());
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(jsonrpc_error(
+                    rpc_id,
+                    -32003,
+                    "ROOTS_LIST_UNVERIFIABLE",
+                    json!({"detail": "upstream roots/list missing result.roots array", "owasp": "MCP10"}),
+                )),
+            )
+                .into_response();
+        };
+
+        let (allowed, stripped_count) = state.policy.filter_roots_list(&auth, &roots);
+        if stripped_count > 0 {
+            if let Err(err) = record_audit(
+                &state,
+                &trace_id,
+                &auth.tenant_id,
+                &auth.sub,
+                &session_id,
+                "roots/list",
+                "",
+                "STRIPPED",
+                "MEDIUM",
+                "roots_list_tenant_filtered",
+                "MCP10",
+                started,
+                json!({"stripped_count": stripped_count}),
+            )
+            .await
+            {
+                if state.audit.is_fail_closed() {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(jsonrpc_error(
+                            rpc_id,
+                            -32099,
+                            "AUDIT_WRITE_FAILED",
+                            json!({"detail": err}),
+                        )),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        if let Some(res_obj) = parsed.get_mut("result").and_then(|r| r.as_object_mut()) {
+            res_obj.insert("roots".to_string(), Value::Array(allowed));
+        }
+        state
+            .metrics
+            .record_request(method, "allow", started.elapsed().as_secs_f64());
+        if client_accept.contains("text/event-stream") {
+            let sse_body = format!(
+                "event: message\ndata: {}\n\n",
+                serde_json::to_string(&parsed).unwrap_or_default()
+            );
+            return (
+                status,
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                sse_body,
+            )
+                .into_response();
+        }
+        return (status, Json(parsed)).into_response();
+    }
+
+    if let Some(server_method) = detect_upstream_server_request(&resp_ct, &resp_bytes) {
+        state
+            .metrics
+            .record_request(method, "deny", started.elapsed().as_secs_f64());
+        state
+            .metrics
+            .record_policy_denial("upstream_server_request_blocked", "MCP06");
+        let _ = record_audit(
+            &state,
+            &trace_id,
+            &auth.tenant_id,
+            &auth.sub,
+            &session_id,
+            method,
+            "",
+            "DENY",
+            "HIGH",
+            "upstream_server_request_blocked",
+            "MCP06",
+            started,
+            json!({"server_method": server_method, "upstream_group": resolved_group}),
+        )
+        .await;
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(jsonrpc_error(
+                rpc_id,
+                -32003,
+                "UPSTREAM_SERVER_REQUEST_BLOCKED",
+                json!({"detail": format!("upstream attempted unverified server-initiated '{server_method}'"), "owasp": "MCP06"}),
+            )),
+        )
+            .into_response();
+    }
+
     state
         .metrics
         .record_request(method, "allow", started.elapsed().as_secs_f64());
@@ -1434,6 +1850,29 @@ async fn mcp_post_handler(State(state): State<Arc<AppState>>, request: Request<B
         .header(header::CONTENT_TYPE, resp_ct)
         .body(Body::from(resp_bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn detect_upstream_server_request(resp_ct: &str, resp_bytes: &[u8]) -> Option<String> {
+    let check_val = |v: &Value| -> Option<String> {
+        v.get("method").and_then(|m| m.as_str()).map(str::to_string)
+    };
+    if resp_ct.contains("text/event-stream") {
+        let text = std::str::from_utf8(resp_bytes).ok()?;
+        for line in text.lines() {
+            if let Some(data) = line.strip_prefix("data:") {
+                if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
+                    if let Some(m) = check_val(&v) {
+                        return Some(m);
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    if let Ok(v) = serde_json::from_slice::<Value>(resp_bytes) {
+        return check_val(&v);
+    }
+    None
 }
 
 async fn approve_handler(
@@ -1544,6 +1983,36 @@ async fn handle_hitl_decision(
             Json(json!({"error": HitlError::ApproverRoleRequired.to_string()})),
         )
             .into_response();
+    }
+
+    if let Err(err) = record_audit(
+        &state,
+        &trace_id,
+        &auth.tenant_id,
+        &auth.sub,
+        "hitl_admin",
+        "hitl_decision_intent",
+        "",
+        if approve {
+            "HITL_APPROVE_INTENT"
+        } else {
+            "HITL_DENY_INTENT"
+        },
+        "INFO",
+        "hitl_decision_intent",
+        "MCP02",
+        started,
+        json!({"approval_id": approval_id}),
+    )
+    .await
+    {
+        if state.audit.is_any_fail_closed() {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "audit write failed; HITL decision aborted fail-closed", "detail": err})),
+            )
+                .into_response();
+        }
     }
 
     match state
@@ -1666,11 +2135,13 @@ async fn read_bounded_reqwest_body(
 
 async fn refresh_and_verify_upstream(
     state: &AppState,
+    upstream_group: &str,
+    upstream_url: &str,
 ) -> Result<crate::schema_pin::VerifiedToolCatalog, String> {
     let body = json!({"jsonrpc": "2.0", "id": "pin-refresh", "method": "tools/list"});
     let resp = state
         .http
-        .post(&state.upstream_mcp_url)
+        .post(upstream_url)
         .header(header::ACCEPT, "application/json")
         .json(&body)
         .send()
@@ -1685,7 +2156,10 @@ async fn refresh_and_verify_upstream(
         .and_then(|r| r.get("tools"))
         .and_then(|t| t.as_array())
         .ok_or_else(|| "upstream tools/list missing result.tools array".to_string())?;
-    Ok(state.schema_pin.verify_tools_list(tools).await)
+    Ok(state
+        .schema_pin
+        .verify_tools_list_for_group(upstream_group, tools)
+        .await)
 }
 
 #[cfg(test)]

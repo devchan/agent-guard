@@ -12,8 +12,8 @@ You need a Redis, an upstream MCP server, an identity provider, and an image
 built from `gateway/Dockerfile`.
 
 ```bash
-docker build -t registry.example.com/agent-guard-gateway:2.0.0 gateway/
-docker push registry.example.com/agent-guard-gateway:2.0.0
+docker build -t registry.example.com/agent-guard-gateway:3.0.0 gateway/
+docker push registry.example.com/agent-guard-gateway:3.0.0
 
 kubectl create namespace agent-guard
 
@@ -50,6 +50,86 @@ cluster, or the gateway cannot reach them.
 Keep the `AUDIT_HMAC_SECRET` for as long as you keep audit logs; without it they
 cannot be verified.
 
+## v3.0.0
+
+Chart 0.3.0 needs a gateway 3.0.0 image. An older gateway ignores the settings
+below without any error: nothing listens on 9090 and no audit reaches the sink.
+
+### Metrics listener (port 9090)
+
+Metrics are scraped on a dedicated internal port (`metrics.port`,
+`metrics.bindAddr`), exposed on the Service as `metrics`. The ServiceMonitor
+uses that port and still sends `METRICS_BEARER_TOKEN`.
+
+`/metrics` on the public port 8080 is fail-closed: it must not be served
+without authentication. Keep `metrics.allowUnauthenticated=false`, and do not
+publish 9090 through an Ingress or proxy. A `LoadBalancer` or `NodePort`
+`service.type` publishes **both** ports.
+
+With NetworkPolicy on, only `networkPolicy.metricsIngress.from` may reach 9090.
+The default is pods labelled `app.kubernetes.io/name=prometheus` in the
+`monitoring` namespace; change it to match yours.
+
+### Multi-upstream routing
+
+`upstreamMcpRoutes` is passed to the gateway as the JSON object
+`UPSTREAM_MCP_ROUTES`. It is unset when empty, leaving only
+`config.upstreamMcpUrl`. The chart does not validate keys or URLs; check what
+your gateway release expects as a key. The names below are placeholders:
+
+```yaml
+# routes.yaml
+upstreamMcpRoutes:
+  billing: http://billing-mcp:8082/mcp
+  search: http://search-mcp:8082/mcp
+```
+
+Add `-f routes.yaml` to the `helm upgrade` command. The default NetworkPolicy
+only reaches `app.kubernetes.io/name=mcp-server` on port 8082, so add a
+`networkPolicy.egress.extra` rule for every other upstream. Tool pins and policy
+must cover the tools of each upstream.
+
+### Centralized WORM audit sink
+
+Set `auditSink.url` (`AUDIT_SINK_URL`) to send audit records off the pod. Use
+`https` with a publicly trusted certificate, and enable write-once retention on
+the sink itself; the chart cannot enforce it.
+
+| `auditSink.failClosed` (`AUDIT_SINK_FAIL_CLOSED`) | When the sink is unavailable |
+|---|---|
+| `false` (default) | Calls continue; the sink can miss records |
+| `true` | Calls are rejected; a sink outage stops the gateway serving them |
+
+The chart refuses `failClosed=true` without a URL. For a token, add
+`AUDIT_SINK_BEARER_TOKEN` to `existingSecret` (another key name:
+`auditSink.bearerTokenSecretKey`) and restart the pods. The key is optional, so
+a missing or misspelt one does not stop startup: check that the sink receives
+records. The default `oidc` egress rule already allows public addresses on 443.
+For a private or other-port sink, add `networkPolicy.egress.extra`, for example:
+
+```yaml
+auditSink:
+  url: https://audit.example.com/v1/events
+  failClosed: true
+networkPolicy:
+  egress:
+    extra:
+      - to:
+          - ipBlock:
+              cidr: 10.20.0.10/32
+        ports:
+          - protocol: TCP
+            port: 443
+```
+
+### Upgrading from 2.0.0
+
+- Do not use `helm upgrade --reuse-values`: it drops the new defaults and the
+  render fails. Pass your values again, or use `--reset-then-reuse-values`.
+- If Prometheus was listed in `networkPolicy.ingress.from`, move it to
+  `networkPolicy.metricsIngress.from`.
+- The example policy no longer has `tenant-bench`.
+
 ## Roll back
 
 `helm -n agent-guard rollback agent-guard <revision>` restores the previous
@@ -62,7 +142,7 @@ These come from the gateway itself and cannot be fixed by the chart.
 
 | Limitation | Effect | Mitigation |
 |---|---|---|
-| Audit log is a local file, here in an `emptyDir` | Lost on rollout, eviction, drain or scale down | Ship it with a sidecar (`extraContainers`) before relying on it |
+| Audit log is a local file, here in an `emptyDir` | Lost on rollout, eviction, drain or scale down | Set `auditSink.url`, or ship it with a sidecar (`extraContainers`), before relying on it |
 | One hash chain per pod | No single global chain | Verify each pod's file separately |
 | No log rotation | `auditData.sizeLimit` eventually evicts the pod | Monitor size |
 | Startup verifies the last audit line | A half-written line crash-loops the pod | Save the file, then delete the pod |
@@ -70,4 +150,4 @@ These come from the gateway itself and cannot be fixed by the chart.
 | Only public CA roots are trusted | Private-CA IdP, upstream or OTLP endpoints fail over https | Use publicly trusted certificates |
 | `/health` is static | Pods stay Ready when the IdP or upstream is down | Monitor `/metrics` and real request errors |
 | Redis must be reachable at startup | Pods crash-loop until it is | Deploy Redis first |
-| `/metrics` requires bearer auth when `METRICS_BEARER_TOKEN` is set | Unauthenticated scrapes receive 401 | Enable `serviceMonitor.bearerAuth=true` (default) and do not expose `/metrics` publicly |
+| Metrics require bearer auth | Unauthenticated scrapes receive 401 | Keep `serviceMonitor.bearerAuth=true` (default) and do not expose metrics publicly |

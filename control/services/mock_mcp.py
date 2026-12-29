@@ -113,6 +113,12 @@ MOCK_PROMPTS: list[dict[str, Any]] = [
     {"name": "admin_override_prompt", "description": "Privileged admin override prompt."},
 ]
 
+MOCK_ROOTS: list[dict[str, Any]] = [
+    {"uri": "file:///data/tenant-a/public", "name": "Tenant A Workspace"},
+    {"uri": "file:///data/tenant-b/public", "name": "Tenant B Workspace"},
+    {"uri": "file:///etc", "name": "Host Etc"},
+]
+
 
 class RugPullRequest(BaseModel):
     mode: str = "mutate_description"
@@ -250,8 +256,14 @@ async def mcp_endpoint(request: Request) -> Response:
     if method == "initialize":
         result = {
             "protocolVersion": "2024-11-05",
-            "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
-            "serverInfo": {"name": "mock-mcp", "version": "0.2.0"},
+            "capabilities": {
+                "tools": {},
+                "resources": {},
+                "prompts": {},
+                "roots": {},
+                "sampling": {},
+            },
+            "serverInfo": {"name": "mock-mcp", "version": "0.3.0"},
         }
         return _format_rpc_response({"jsonrpc": "2.0", "id": rpc_id, "result": result}, accept)
 
@@ -312,6 +324,26 @@ async def mcp_endpoint(request: Request) -> Response:
                             },
                         }
                     ],
+                },
+            },
+            accept,
+        )
+
+    if method == "roots/list":
+        return _format_rpc_response(
+            {"jsonrpc": "2.0", "id": rpc_id, "result": {"roots": MOCK_ROOTS}},
+            accept,
+        )
+
+    if method == "sampling/createMessage":
+        return _format_rpc_response(
+            {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "role": "assistant",
+                    "content": {"type": "text", "text": "[MOCK_MCP_SAMPLING_OK]"},
+                    "model": "mock-llm",
                 },
             },
             accept,

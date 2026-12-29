@@ -149,3 +149,19 @@ def test_mock_mcp_resources_and_prompts() -> None:
     )
     assert pr_get.status_code == 200
     assert "MOCK_MCP_PROMPT" in pr_get.json()["result"]["messages"][0]["content"]["text"]
+
+    roots_r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 14, "method": "roots/list"})
+    assert roots_r.status_code == 200
+    assert len(roots_r.json()["result"]["roots"]) >= 2
+
+    samp_r = client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "sampling/createMessage",
+            "params": {"messages": [], "maxTokens": 64},
+        },
+    )
+    assert samp_r.status_code == 200
+    assert "MOCK_MCP_SAMPLING_OK" in samp_r.json()["result"]["content"]["text"]
