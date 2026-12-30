@@ -48,6 +48,12 @@ flowchart LR
 
 Any database account used by an upstream MCP server **MUST** be read-only (`NOSUPERUSER`, no write or DDL privileges) and restricted to only the tenant's own tables, plus row-level security (RLS) where tables are shared. The gateway parses SQL with `sqlparser`, not with the database's own parser, so the two can disagree about what a statement means. The database grants must hold even if a query gets past the gateway. See [Upstream Database Least-Privilege Hardening](./deploy/README.md#upstream-database-least-privilege-hardening).
 
+#### Upgrading: `allowed_sql_tables` now fails closed
+
+**Breaking change.** A missing or empty `allowed_sql_tables` now fails closed. After upgrading, a tenant without it has every query that reads a real table denied until you add `allowed_sql_tables` to that tenant's policy. Table-free queries such as `SELECT 1` are still allowed.
+
+The gateway logs a startup warning naming any tenant that can invoke a `sql_readonly` tool without `allowed_sql_tables`. Add the lists before upgrading, and check the startup logs afterwards. See [the upgrade steps](./deploy/README.md#upgrading-empty-allowed_sql_tables-now-fails-closed).
+
 ---
 
 ## Quickstart
