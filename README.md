@@ -48,11 +48,37 @@ flowchart LR
 
 Any database account used by an upstream MCP server **MUST** be read-only (`NOSUPERUSER`, no write or DDL privileges) and restricted to only the tenant's own tables, plus row-level security (RLS) where tables are shared. The gateway parses SQL with `sqlparser`, not with the database's own parser, so the two can disagree about what a statement means. The database grants must hold even if a query gets past the gateway. See [Upstream Database Least-Privilege Hardening](./deploy/README.md#upstream-database-least-privilege-hardening).
 
-#### Upgrading: `allowed_sql_tables` now fails closed
+#### Upgrading: strict policy config now fails closed
 
-**Breaking change.** A missing or empty `allowed_sql_tables` now fails closed. After upgrading, a tenant without it has every query that reads a real table denied until you add `allowed_sql_tables` to that tenant's policy. Table-free queries such as `SELECT 1` are still allowed.
+**Breaking changes.** Check your policy before upgrading.
 
-The gateway logs a startup warning naming any tenant that can invoke a `sql_readonly` tool without `allowed_sql_tables`. Add the lists before upgrading, and check the startup logs afterwards. See [the upgrade steps](./deploy/README.md#upgrading-empty-allowed_sql_tables-now-fails-closed).
+The gateway now refuses to start when:
+
+- `tools.<name>.inspector` is not exactly `sql_readonly`, `path_jailed`, `outbound_email`, `outbound_exfil` or `none`. A missing, empty, wrong-case or unknown value stops startup with an error naming the tool and the bad value.
+- The policy YAML has an unknown key at any level (top level, `defaults`, `tools.<name>`, `tenants.<name>`, `tenants.<name>.roles.<name>`), so a typo such as `allowed_sql_table` fails.
+
+Tenants see new denials when these tenant-level lists are missing or empty, even if their roles list values:
+
+- `allowed_prompts`: all `prompts/get` calls are denied and `prompts/list` is stripped.
+- `allowed_resource_uri_prefixes`: all `resources/read` calls are denied, and `resources/list` and `roots/list` are stripped.
+- `allowed_sql_tables`: every query that reads a real table is denied until you add `allowed_sql_tables` to that tenant's policy. Table-free queries such as `SELECT 1` are still allowed.
+
+The gateway logs startup warnings for tools with `inspector: none`, and for tenants whose roles list prompts, resource URI prefixes or `sql_readonly` tools without the matching tenant allowlist.
+
+To check a policy before upgrading, run the new version from the repository root against your policy and tools lock:
+
+```bash
+POLICY_PATH="$PWD/my-policy.yaml" \
+TOOLS_LOCK_PATH="$PWD/policies/tools.lock.json" \
+AUDIT_HMAC_SECRET=placeholder \
+HITL_HMAC_SECRET=placeholder \
+REDIS_URL=invalid://dry-run \
+OIDC_JWKS_URL=http://127.0.0.1:1/jwks \
+RUST_LOG=info \
+cargo run --manifest-path gateway/Cargo.toml --bin agent-guard-gateway
+```
+
+A valid policy gets as far as the Redis connection and fails there, which is expected (as is the JWKS fetch warning); review the warnings logged before it. An invalid policy stops earlier with a policy error. See [the upgrade steps](./deploy/README.md#upgrading-strict-policy-config-now-fails-closed).
 
 ---
 

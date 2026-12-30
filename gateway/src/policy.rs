@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -28,16 +28,19 @@ pub enum PolicyError {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyConfig {
     pub version: String,
     pub defaults: PolicyDefaults,
     #[serde(default)]
     pub upstreams: HashMap<String, String>,
+    #[serde(deserialize_with = "deserialize_tools_map")]
     pub tools: HashMap<String, ToolPolicyMeta>,
     pub tenants: HashMap<String, TenantPolicy>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyDefaults {
     pub max_body_bytes: usize,
     pub default_action: String,
@@ -73,16 +76,126 @@ pub enum RiskLevel {
     High,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolInspector {
+    SqlReadonly,
+    PathJailed,
+    OutboundEmail,
+    OutboundExfil,
+    None,
+}
+
+impl ToolInspector {
+    fn from_policy_str(s: &str) -> Option<Self> {
+        match s {
+            "sql_readonly" => Some(Self::SqlReadonly),
+            "path_jailed" => Some(Self::PathJailed),
+            "outbound_email" => Some(Self::OutboundEmail),
+            "outbound_exfil" => Some(Self::OutboundExfil),
+            "none" => Some(Self::None),
+            _ => Option::None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolPolicyMeta {
     pub risk: RiskLevel,
     pub estimated_tokens: u64,
-    pub inspector: String,
+    pub inspector: ToolInspector,
     #[serde(default)]
     pub upstream: Option<String>,
 }
 
+#[derive(Default)]
+enum RawInspectorField {
+    #[default]
+    Missing,
+    Present(serde_yaml::Value),
+}
+
+impl<'de> serde::Deserialize<'de> for RawInspectorField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        serde_yaml::Value::deserialize(deserializer).map(RawInspectorField::Present)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawToolPolicyMeta {
+    risk: RiskLevel,
+    estimated_tokens: u64,
+    #[serde(default)]
+    inspector: RawInspectorField,
+    #[serde(default)]
+    upstream: Option<String>,
+}
+
+fn render_invalid_yaml_value(val: &serde_yaml::Value) -> String {
+    match val {
+        serde_yaml::Value::Null => "null".to_string(),
+        serde_yaml::Value::Bool(b) => b.to_string(),
+        serde_yaml::Value::Number(n) => n.to_string(),
+        serde_yaml::Value::String(s) => s.clone(),
+        other => serde_yaml::to_string(other)
+            .unwrap_or_else(|_| "<invalid>".to_string())
+            .trim()
+            .to_string(),
+    }
+}
+
+fn deserialize_tools_map<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, ToolPolicyMeta>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw_map = BTreeMap::<String, RawToolPolicyMeta>::deserialize(deserializer)?;
+    let mut out = HashMap::with_capacity(raw_map.len());
+    for (tool_name, raw) in raw_map {
+        let inspector = match raw.inspector {
+            RawInspectorField::Missing => {
+                return Err(serde::de::Error::custom(format!(
+                    "tool '{tool_name}' is missing required field 'inspector' \
+                     (expected one of: sql_readonly, path_jailed, outbound_email, outbound_exfil, none)"
+                )));
+            }
+            RawInspectorField::Present(serde_yaml::Value::String(s)) => {
+                ToolInspector::from_policy_str(&s).ok_or_else(|| {
+                    serde::de::Error::custom(format!(
+                        "tool '{tool_name}' has invalid inspector '{s}' \
+                         (expected one of: sql_readonly, path_jailed, outbound_email, outbound_exfil, none)"
+                    ))
+                })?
+            }
+            RawInspectorField::Present(other) => {
+                let rendered = render_invalid_yaml_value(&other);
+                return Err(serde::de::Error::custom(format!(
+                    "tool '{tool_name}' has invalid inspector '{rendered}' \
+                     (expected one of: sql_readonly, path_jailed, outbound_email, outbound_exfil, none)"
+                )));
+            }
+        };
+        out.insert(
+            tool_name,
+            ToolPolicyMeta {
+                risk: raw.risk,
+                estimated_tokens: raw.estimated_tokens,
+                inspector,
+                upstream: raw.upstream,
+            },
+        );
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TenantPolicy {
     pub rate_limit_per_minute: Option<u64>,
     pub subject_rate_limit_per_minute: Option<u64>,
@@ -104,6 +217,7 @@ pub struct TenantPolicy {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RolePolicy {
     #[serde(default)]
     pub allowed_tools: Vec<String>,
@@ -272,7 +386,7 @@ impl PolicyEngine {
             .config
             .tools
             .iter()
-            .filter(|(_, meta)| meta.inspector == "sql_readonly")
+            .filter(|(_, meta)| meta.inspector == ToolInspector::SqlReadonly)
             .map(|(name, _)| name.as_str())
             .collect();
         if sql_tools.is_empty() {
@@ -289,6 +403,54 @@ impl PolicyEngine {
                             .iter()
                             .any(|t| sql_tools.contains(&t.as_str()))
                     })
+            })
+            .map(|(tenant_id, _)| tenant_id.clone())
+            .collect();
+        missing.sort();
+        missing
+    }
+
+    pub fn tools_with_no_inspector(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .config
+            .tools
+            .iter()
+            .filter(|(_, meta)| meta.inspector == ToolInspector::None)
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    pub fn tenants_with_prompts_missing_allowed_prompts(&self) -> Vec<String> {
+        let mut missing: Vec<String> = self
+            .config
+            .tenants
+            .iter()
+            .filter(|(_, tenant)| {
+                tenant.allowed_prompts.is_empty()
+                    && tenant
+                        .roles
+                        .values()
+                        .any(|role| !role.allowed_prompts.is_empty())
+            })
+            .map(|(tenant_id, _)| tenant_id.clone())
+            .collect();
+        missing.sort();
+        missing
+    }
+
+    pub fn tenants_with_resources_missing_allowed_uri_prefixes(&self) -> Vec<String> {
+        let mut missing: Vec<String> = self
+            .config
+            .tenants
+            .iter()
+            .filter(|(_, tenant)| {
+                tenant.allowed_resource_uri_prefixes.is_empty()
+                    && tenant
+                        .roles
+                        .values()
+                        .any(|role| !role.allowed_resource_uri_prefixes.is_empty())
             })
             .map(|(tenant_id, _)| tenant_id.clone())
             .collect();
@@ -345,20 +507,20 @@ impl PolicyEngine {
             );
         }
 
-        let checked_keys: &[&str] = match tool_meta.inspector.as_str() {
-            "sql_readonly" => &["sql"],
-            "path_jailed" => &["path"],
-            "outbound_email" => &["to", "subject", "body"],
-            "outbound_exfil" => &["recipient_account", "amount", "memo"],
-            _ => &[],
+        let checked_keys: &[&str] = match tool_meta.inspector {
+            ToolInspector::SqlReadonly => &["sql"],
+            ToolInspector::PathJailed => &["path"],
+            ToolInspector::OutboundEmail => &["to", "subject", "body"],
+            ToolInspector::OutboundExfil => &["recipient_account", "amount", "memo"],
+            ToolInspector::None => &[],
         };
         if let Err(reason) = validate_argument_keys(args, checked_keys, schema_keys) {
             return PolicyDecision::deny("json_key_smuggling", "MCP05", reason);
         }
 
         let mut normalized_args: Option<Value> = None;
-        match tool_meta.inspector.as_str() {
-            "sql_readonly" => {
+        match tool_meta.inspector {
+            ToolInspector::SqlReadonly => {
                 let sql = args.get("sql").and_then(|v| v.as_str()).unwrap_or("");
                 match inspect_and_rebuild_sql_readonly(sql, &tenant.allowed_sql_tables) {
                     Ok(rebuilt_sql) => {
@@ -373,13 +535,13 @@ impl PolicyEngine {
                     }
                 }
             }
-            "path_jailed" => {
+            ToolInspector::PathJailed => {
                 let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 if let Err(reason) = inspect_path_jailed(path, &tenant.allowed_path_prefixes) {
                     return PolicyDecision::deny("path_traversal_jail", "MCP05", reason);
                 }
             }
-            "outbound_email" => {
+            ToolInspector::OutboundEmail => {
                 let to = args.get("to").and_then(|v| v.as_str()).unwrap_or("");
                 if let Err(reason) = inspect_email_domain(to, &tenant.allowed_email_domains) {
                     return PolicyDecision::deny("outbound_email_allowlist", "MCP06", reason);
@@ -397,7 +559,7 @@ impl PolicyEngine {
                     );
                 }
             }
-            "outbound_exfil" => {
+            ToolInspector::OutboundExfil => {
                 if let Some(finding) = self.scan_value_for_secrets(args) {
                     let owasp = if finding == "prompt_injection_marker" {
                         "MCP06"
@@ -411,7 +573,7 @@ impl PolicyEngine {
                     );
                 }
             }
-            _ => {}
+            ToolInspector::None => {}
         }
 
         let mut decision =
@@ -434,11 +596,10 @@ impl PolicyEngine {
             .filter_map(|role| tenant.roles.get(role))
             .flat_map(|rp| rp.allowed_resource_uri_prefixes.iter().cloned())
             .filter(|p| {
-                tenant.allowed_resource_uri_prefixes.is_empty()
-                    || tenant
-                        .allowed_resource_uri_prefixes
-                        .iter()
-                        .any(|tp| tp == p)
+                tenant
+                    .allowed_resource_uri_prefixes
+                    .iter()
+                    .any(|tp| tp == p)
             })
             .collect();
         if role_prefixes.is_empty() {
@@ -507,8 +668,7 @@ impl PolicyEngine {
                 .get(role)
                 .is_some_and(|rp| rp.allowed_prompts.iter().any(|p| p == prompt_name))
         });
-        let tenant_allows = tenant.allowed_prompts.is_empty()
-            || tenant.allowed_prompts.iter().any(|p| p == prompt_name);
+        let tenant_allows = tenant.allowed_prompts.iter().any(|p| p == prompt_name);
         if !role_allows || !tenant_allows {
             return PolicyDecision::deny(
                 "prompt_default_deny",
@@ -2650,6 +2810,315 @@ tenants:
                 .tenants_with_sql_tool_missing_allowed_tables()
                 .is_empty(),
             "expected default.yaml to configure allowed_sql_tables for all SQL-enabled tenants"
+        );
+    }
+
+    #[test]
+    fn test_invalid_tool_inspector_rejected_at_load() {
+        let cases = [
+            ("query_db", "sql_read_only", "sql_read_only"),
+            ("read_file", "path_jail", "path_jail"),
+            ("send_email", "outbound_emails", "outbound_emails"),
+            (
+                "initiate_payment",
+                "outbound_exfiltrate",
+                "outbound_exfiltrate",
+            ),
+            ("query_db", "SQL_READONLY", "SQL_READONLY"),
+            ("read_file", "Path_Jailed", "Path_Jailed"),
+            ("fetch_inbox", "None", "None"),
+            ("query_db", "\"\"", ""),
+            ("query_db", "null", "null"),
+        ];
+
+        for (tool_name, raw_yaml_val, expected_val) in cases {
+            let yaml = format!(
+                r#"
+version: "1.0"
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools:
+  {tool_name}:
+    risk: low
+    estimated_tokens: 100
+    inspector: {raw_yaml_val}
+tenants: {{}}
+"#
+            );
+            let err = serde_yaml::from_str::<PolicyConfig>(&yaml).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains(tool_name),
+                "expected error for {tool_name}={raw_yaml_val} to name tool '{tool_name}', got: {msg}"
+            );
+            if !expected_val.is_empty() {
+                assert!(
+                    msg.contains(expected_val),
+                    "expected error for {tool_name}={raw_yaml_val} to name bad value '{expected_val}', got: {msg}"
+                );
+            }
+        }
+
+        // Missing inspector key altogether
+        let missing_yaml = r#"
+version: "1.0"
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools:
+  query_db:
+    risk: low
+    estimated_tokens: 100
+tenants: {}
+"#;
+        let err = serde_yaml::from_str::<PolicyConfig>(missing_yaml).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("query_db") && msg.contains("inspector"),
+            "expected missing inspector error to name 'query_db' and 'inspector', got: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_unknown_policy_fields_rejected_at_every_level() {
+        let cases = [
+            (
+                "top_level",
+                "extra_top_key",
+                r#"
+version: "1.0"
+extra_top_key: true
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools: {}
+tenants: {}
+"#,
+            ),
+            (
+                "defaults",
+                "max_body_byte",
+                r#"
+version: "1.0"
+defaults:
+  max_body_byte: 1024
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools: {}
+tenants: {}
+"#,
+            ),
+            (
+                "tool",
+                "inspectors",
+                r#"
+version: "1.0"
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools:
+  query_db:
+    risk: low
+    estimated_tokens: 100
+    inspector: sql_readonly
+    inspectors: sql_readonly
+tenants: {}
+"#,
+            ),
+            (
+                "tenant",
+                "allowed_sql_table",
+                r#"
+version: "1.0"
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools: {}
+tenants:
+  tenant-a:
+    allowed_sql_table: [sales]
+    roles: {}
+"#,
+            ),
+            (
+                "role",
+                "allowed_tool",
+                r#"
+version: "1.0"
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools: {}
+tenants:
+  tenant-a:
+    roles:
+      analyst:
+        allowed_tool: [query_db]
+"#,
+            ),
+        ];
+
+        for (level, field, yaml) in cases {
+            let err = serde_yaml::from_str::<PolicyConfig>(yaml).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains(field),
+                "expected unknown field error at {level} to mention '{field}', got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_shipped_policy_files_load_cleanly() {
+        for rel in [
+            "../policies/default.yaml",
+            "../policies/bench.yaml",
+            "../deploy/helm/agent-guard/files/default.yaml",
+        ] {
+            PolicyEngine::from_file(rel)
+                .unwrap_or_else(|e| panic!("expected shipped policy '{rel}' to load cleanly: {e}"));
+        }
+    }
+
+    #[test]
+    fn test_missing_or_empty_allowed_prompts_and_resource_uri_prefixes_fail_closed() {
+        let yaml = r#"
+version: "1.0"
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools: {}
+tenants:
+  tenant-missing:
+    roles:
+      analyst:
+        allowed_prompts: [summarize_sales]
+        allowed_resource_uri_prefixes: [file:///data/tenant-missing/public]
+  tenant-empty:
+    allowed_prompts: []
+    allowed_resource_uri_prefixes: []
+    roles:
+      analyst:
+        allowed_prompts: [summarize_sales]
+        allowed_resource_uri_prefixes: [file:///data/tenant-empty/public]
+  tenant-no-grants:
+    roles:
+      analyst: {}
+  tenant-ok:
+    allowed_prompts: [summarize_sales]
+    allowed_resource_uri_prefixes: [file:///data/tenant-ok/public]
+    roles:
+      analyst:
+        allowed_prompts: [summarize_sales]
+        allowed_resource_uri_prefixes: [file:///data/tenant-ok/public]
+"#;
+        let cfg: PolicyConfig = serde_yaml::from_str(yaml).unwrap();
+        let engine = PolicyEngine::from_config(cfg);
+
+        for tenant_id in ["tenant-missing", "tenant-empty"] {
+            let ctx = auth(tenant_id, "analyst");
+
+            let prompt_dec = engine.evaluate_prompt_get(&ctx, "summarize_sales", &json!({}));
+            assert!(
+                !prompt_dec.allowed && prompt_dec.rule == "prompt_default_deny",
+                "expected prompt_default_deny for {tenant_id}, got {prompt_dec:?}"
+            );
+
+            let (prompts, stripped_prompts) =
+                engine.filter_prompts_list(&ctx, &[json!({"name": "summarize_sales"})]);
+            assert!(prompts.is_empty() && stripped_prompts == 1);
+
+            let uri = format!("file:///data/{tenant_id}/public/doc.txt");
+            let res_dec = engine.evaluate_resource_read(&ctx, &uri);
+            assert!(
+                !res_dec.allowed && res_dec.rule == "rbac_default_deny",
+                "expected rbac_default_deny for {tenant_id}, got {res_dec:?}"
+            );
+
+            let (resources, stripped_res) =
+                engine.filter_resources_list(&ctx, &[json!({"uri": uri})]);
+            assert!(resources.is_empty() && stripped_res == 1);
+
+            let (roots, stripped_roots) = engine.filter_roots_list(&ctx, &[json!({"uri": uri})]);
+            assert!(roots.is_empty() && stripped_roots == 1);
+        }
+
+        let ok_ctx = auth("tenant-ok", "analyst");
+        assert!(
+            engine
+                .evaluate_prompt_get(&ok_ctx, "summarize_sales", &json!({}))
+                .allowed
+        );
+        assert!(
+            engine
+                .evaluate_resource_read(&ok_ctx, "file:///data/tenant-ok/public/doc.txt")
+                .allowed
+        );
+
+        assert_eq!(
+            engine.tenants_with_prompts_missing_allowed_prompts(),
+            vec!["tenant-empty".to_string(), "tenant-missing".to_string()]
+        );
+        assert_eq!(
+            engine.tenants_with_resources_missing_allowed_uri_prefixes(),
+            vec!["tenant-empty".to_string(), "tenant-missing".to_string()]
+        );
+
+        for rel in [
+            "../policies/default.yaml",
+            "../policies/bench.yaml",
+            "../deploy/helm/agent-guard/files/default.yaml",
+        ] {
+            let shipped = PolicyEngine::from_file(rel).unwrap();
+            assert!(
+                shipped
+                    .tenants_with_prompts_missing_allowed_prompts()
+                    .is_empty(),
+                "{rel} should have no tenants missing allowed_prompts"
+            );
+            assert!(
+                shipped
+                    .tenants_with_resources_missing_allowed_uri_prefixes()
+                    .is_empty(),
+                "{rel} should have no tenants missing allowed_resource_uri_prefixes"
+            );
+        }
+        assert_eq!(
+            test_engine().tools_with_no_inspector(),
+            vec!["delete_record".to_string(), "fetch_inbox".to_string()]
         );
     }
 }

@@ -130,30 +130,84 @@ networkPolicy:
   `networkPolicy.metricsIngress.from`.
 - The example policy no longer has `tenant-bench`.
 
-### Upgrading: empty `allowed_sql_tables` now fails closed
+### Upgrading: strict policy config now fails closed
 
-**Breaking change.** A missing or empty `allowed_sql_tables` now fails closed.
-After upgrading, a tenant without it has every query that reads a real table
-denied until you add `allowed_sql_tables` to that tenant's policy. Table-free
-queries such as `SELECT 1` are still allowed.
+**Breaking changes.** Check your policy before upgrading.
 
-Before upgrading, add the list to every tenant whose roles can invoke a
-`sql_readonly` tool (`query_db` in the example policy):
+#### Policies rejected at startup
+
+- `tools.<name>.inspector` must be exactly one of `sql_readonly`,
+  `path_jailed`, `outbound_email`, `outbound_exfil` or `none`. A missing, empty,
+  wrong-case or unknown value stops the gateway with an error naming the tool
+  and the bad value.
+- Unknown keys are rejected at every level of the policy YAML: top level,
+  `defaults`, `tools.<name>`, `tenants.<name>` and
+  `tenants.<name>.roles.<name>`. A typo such as `allowed_sql_table` fails at
+  startup.
+
+#### New denials
+
+These apply when the tenant-level list is missing or empty, even if the
+tenant's roles list values:
+
+- `allowed_prompts`: all `prompts/get` calls are denied and `prompts/list` is
+  stripped.
+- `allowed_resource_uri_prefixes`: all `resources/read` calls are denied, and
+  `resources/list` and `roots/list` are stripped.
+- `allowed_sql_tables`: every query that reads a real table is denied until you
+  add `allowed_sql_tables` to that tenant's policy. Table-free queries such as
+  `SELECT 1` are still allowed.
+
+Before upgrading, add these lists to every tenant that needs them:
 
 ```yaml
 tenants:
   tenant-a:
+    allowed_prompts:
+      - summarize_sales
+    allowed_resource_uri_prefixes:
+      - file:///data/tenant-a/public
     allowed_sql_tables:
       - sales
       - orders_a
 ```
 
+#### Startup warnings
+
+The gateway logs a warning at startup for:
+
+- tools with `inspector: none`;
+- tenants whose roles list prompts, resource URI prefixes or `sql_readonly`
+  tools without the matching tenant allowlist.
+
+#### Check a policy before upgrading
+
+From the root of a checkout of the new version, run the gateway against your
+candidate policy and tools lock. The secrets are placeholders, and the Redis and
+JWKS addresses are dummies:
+
+```bash
+POLICY_PATH="$PWD/my-policy.yaml" \
+TOOLS_LOCK_PATH="$PWD/policies/tools.lock.json" \
+AUDIT_HMAC_SECRET=placeholder \
+HITL_HMAC_SECRET=placeholder \
+REDIS_URL=invalid://dry-run \
+OIDC_JWKS_URL=http://127.0.0.1:1/jwks \
+RUST_LOG=info \
+cargo run --manifest-path gateway/Cargo.toml --bin agent-guard-gateway
+```
+
+The policy is parsed and validated before the Redis connection:
+
+- **Invalid:** the gateway stops with a policy error. Fix it and run again.
+- **Valid:** the gateway fails at the Redis connection, which is expected, as is
+  the JWKS fetch warning. Review any policy warnings logged before the failure.
+
+The exit status is non-zero in both cases, so read the error message.
+
 With the chart, pass the updated policy with
 `--set-file policy.defaultYaml=./my-policy.yaml`; the pods roll to load it.
-
-The gateway logs a startup warning naming any tenant that can invoke a
-`sql_readonly` tool without `allowed_sql_tables`. Check the startup logs after
-upgrading.
+Check the startup logs after upgrading.
 
 ## Upstream Database Least-Privilege Hardening
 

@@ -43,6 +43,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "tenant can invoke a sql_readonly tool but has no allowed_sql_tables configured; all table queries will be denied fail-closed"
         );
     }
+    for tool_name in policy.tools_with_no_inspector() {
+        tracing::warn!(
+            tool = %tool_name,
+            "tool is configured with inspector: none; tool arguments will not undergo content inspection"
+        );
+    }
+    for tenant_id in policy.tenants_with_prompts_missing_allowed_prompts() {
+        tracing::warn!(
+            tenant_id = %tenant_id,
+            "tenant roles grant allowed_prompts but tenant has no allowed_prompts configured; all prompt requests will be denied fail-closed"
+        );
+    }
+    for tenant_id in policy.tenants_with_resources_missing_allowed_uri_prefixes() {
+        tracing::warn!(
+            tenant_id = %tenant_id,
+            "tenant roles grant allowed_resource_uri_prefixes but tenant has no allowed_resource_uri_prefixes configured; all resource reads will be denied fail-closed"
+        );
+    }
     let max_body_bytes = cfg.max_body_bytes.min(policy.defaults().max_body_bytes);
 
     let mut merged_routes = policy.configured_upstreams().clone();
