@@ -22,6 +22,12 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: Check shipped policy files
+        run: |
+          cargo build --bin agent-guard-gateway
+          for policy in ../policies/default.yaml ../policies/bench.yaml ../deploy/helm/agent-guard/files/default.yaml; do
+            ./target/debug/agent-guard-gateway --check-policy --policy "$policy" --tools-lock ../policies/tools.lock.json
+          done
 
   python-ci:
     runs-on: ubuntu-latest

@@ -25,17 +25,22 @@ pub enum PolicyError {
     Io(#[from] std::io::Error),
     #[error("invalid policy YAML: {0}")]
     Parse(#[from] serde_yaml::Error),
+    #[error("invalid policy config: {0}")]
+    Validation(String),
 }
+
+pub const SUPPORTED_POLICY_VERSIONS: &[&str] = &["1.0"];
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyConfig {
     pub version: String,
     pub defaults: PolicyDefaults,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_upstreams_map")]
     pub upstreams: HashMap<String, String>,
     #[serde(deserialize_with = "deserialize_tools_map")]
     pub tools: HashMap<String, ToolPolicyMeta>,
+    #[serde(deserialize_with = "deserialize_tenants_map")]
     pub tenants: HashMap<String, TenantPolicy>,
 }
 
@@ -149,13 +154,87 @@ fn render_invalid_yaml_value(val: &serde_yaml::Value) -> String {
     }
 }
 
+fn deserialize_unique_map<'de, D, V>(
+    deserializer: D,
+    map_name: &'static str,
+) -> Result<HashMap<String, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: serde::Deserialize<'de>,
+{
+    struct UniqueMapVisitor<V> {
+        map_name: &'static str,
+        marker: std::marker::PhantomData<V>,
+    }
+
+    impl<'de, V> serde::de::Visitor<'de> for UniqueMapVisitor<V>
+    where
+        V: serde::Deserialize<'de>,
+    {
+        type Value = HashMap<String, V>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "a map for '{}' with unique keys", self.map_name)
+        }
+
+        fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut map = HashMap::with_capacity(access.size_hint().unwrap_or(0));
+            while let Some(key) = access.next_key::<String>()? {
+                if map.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate key '{key}' in '{}' map",
+                        self.map_name
+                    )));
+                }
+                let value = access.next_value::<V>()?;
+                map.insert(key, value);
+            }
+            Ok(map)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueMapVisitor {
+        map_name,
+        marker: std::marker::PhantomData,
+    })
+}
+
+fn deserialize_upstreams_map<'de, D>(deserializer: D) -> Result<HashMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_unique_map(deserializer, "upstreams")
+}
+
+fn deserialize_tenants_map<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, TenantPolicy>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_unique_map(deserializer, "tenants")
+}
+
+fn deserialize_roles_map<'de, D>(deserializer: D) -> Result<HashMap<String, RolePolicy>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_unique_map(deserializer, "roles")
+}
+
 fn deserialize_tools_map<'de, D>(
     deserializer: D,
 ) -> Result<HashMap<String, ToolPolicyMeta>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let raw_map = BTreeMap::<String, RawToolPolicyMeta>::deserialize(deserializer)?;
+    let raw_map: BTreeMap<String, RawToolPolicyMeta> =
+        deserialize_unique_map(deserializer, "tools")?
+            .into_iter()
+            .collect();
     let mut out = HashMap::with_capacity(raw_map.len());
     for (tool_name, raw) in raw_map {
         let inspector = match raw.inspector {
@@ -212,8 +291,113 @@ pub struct TenantPolicy {
     pub allowed_email_domains: Vec<String>,
     #[serde(default)]
     pub allowed_sql_tables: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_roles_map")]
     pub roles: HashMap<String, RolePolicy>,
+}
+
+impl PolicyConfig {
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        if !SUPPORTED_POLICY_VERSIONS.contains(&self.version.as_str()) {
+            return Err(PolicyError::Validation(format!(
+                "unsupported policy version '{}': supported versions are {}",
+                self.version,
+                SUPPORTED_POLICY_VERSIONS.join(", ")
+            )));
+        }
+        if self.defaults.default_action != "deny" {
+            return Err(PolicyError::Validation(format!(
+                "invalid defaults.default_action '{}': must be \"deny\"",
+                self.defaults.default_action
+            )));
+        }
+        if self.defaults.max_body_bytes == 0 {
+            return Err(PolicyError::Validation(
+                "defaults.max_body_bytes must be greater than 0".to_string(),
+            ));
+        }
+        for (field, value) in [
+            ("rate_limit_per_minute", self.defaults.rate_limit_per_minute),
+            (
+                "subject_rate_limit_per_minute",
+                self.defaults.subject_rate_limit_per_minute,
+            ),
+            ("session_token_budget", self.defaults.session_token_budget),
+            ("subject_token_budget", self.defaults.subject_token_budget),
+        ] {
+            if value == 0 {
+                return Err(PolicyError::Validation(format!(
+                    "defaults.{field} must be greater than 0"
+                )));
+            }
+        }
+
+        let mut tenant_ids: Vec<&String> = self.tenants.keys().collect();
+        tenant_ids.sort();
+        for tenant_id in tenant_ids {
+            let tenant = &self.tenants[tenant_id];
+            for (field, value) in [
+                ("rate_limit_per_minute", tenant.rate_limit_per_minute),
+                (
+                    "subject_rate_limit_per_minute",
+                    tenant.subject_rate_limit_per_minute,
+                ),
+                ("session_token_budget", tenant.session_token_budget),
+                ("subject_token_budget", tenant.subject_token_budget),
+            ] {
+                if value == Some(0) {
+                    return Err(PolicyError::Validation(format!(
+                        "tenant '{tenant_id}' {field} must be greater than 0"
+                    )));
+                }
+            }
+
+            for (field, entries) in [
+                ("allowed_path_prefixes", &tenant.allowed_path_prefixes),
+                (
+                    "allowed_resource_uri_prefixes",
+                    &tenant.allowed_resource_uri_prefixes,
+                ),
+                ("allowed_prompts", &tenant.allowed_prompts),
+                ("allowed_email_domains", &tenant.allowed_email_domains),
+                ("allowed_sql_tables", &tenant.allowed_sql_tables),
+            ] {
+                if entries.iter().any(|entry| entry.trim().is_empty()) {
+                    return Err(PolicyError::Validation(format!(
+                        "tenant '{tenant_id}' {field} contains an empty or whitespace-only entry"
+                    )));
+                }
+            }
+
+            let mut role_names: Vec<&String> = tenant.roles.keys().collect();
+            role_names.sort();
+            for role_name in role_names {
+                let role = &tenant.roles[role_name];
+                for (field, entries) in [
+                    ("allowed_tools", &role.allowed_tools),
+                    (
+                        "allowed_resource_uri_prefixes",
+                        &role.allowed_resource_uri_prefixes,
+                    ),
+                    ("allowed_prompts", &role.allowed_prompts),
+                ] {
+                    if entries.iter().any(|entry| entry.trim().is_empty()) {
+                        return Err(PolicyError::Validation(format!(
+                            "tenant '{tenant_id}' role '{role_name}' {field} contains an empty or whitespace-only entry"
+                        )));
+                    }
+                }
+                for tool_name in &role.allowed_tools {
+                    if !self.tools.contains_key(tool_name) {
+                        return Err(PolicyError::Validation(format!(
+                            "tenant '{tenant_id}' role '{role_name}' lists undeclared tool '{tool_name}' (not defined under 'tools')"
+                        )));
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -278,7 +462,12 @@ pub struct PolicyEngine {
 impl PolicyEngine {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, PolicyError> {
         let raw = std::fs::read_to_string(path)?;
-        let config: PolicyConfig = serde_yaml::from_str(&raw)?;
+        Self::from_yaml(&raw)
+    }
+
+    pub fn from_yaml(raw: &str) -> Result<Self, PolicyError> {
+        let config: PolicyConfig = serde_yaml::from_str(raw)?;
+        config.validate()?;
         Ok(Self::from_config(config))
     }
 
@@ -456,6 +645,75 @@ impl PolicyEngine {
             .collect();
         missing.sort();
         missing
+    }
+
+    pub fn unmatchable_sql_table_entries(&self) -> Vec<(String, String, &'static str)> {
+        let mut out = Vec::new();
+        for (tenant_id, tenant) in &self.config.tenants {
+            for entry in &tenant.allowed_sql_tables {
+                let reason = if entry.contains("--")
+                    || entry.contains("/*")
+                    || entry.contains('$')
+                    || entry.chars().any(|c| {
+                        (c.is_whitespace() || c.is_control()) && !matches!(c, ' ' | '\t' | '\n')
+                    }) {
+                    Some("contains characters rejected by the SQL guard and can never match")
+                } else if entry != entry.trim() {
+                    Some("has leading or trailing whitespace and will not match SQL table references")
+                } else if entry.split('.').any(|seg| seg.is_empty()) {
+                    Some("contains an empty schema/table segment and can never match")
+                } else if entry
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|base| base.eq_ignore_ascii_case("only"))
+                {
+                    Some("table name 'only' is unconditionally rejected by the SQL inspector and can never match")
+                } else if entry.contains('"') || entry.contains('\'') {
+                    Some("contains quote characters; SQL identifiers are normalized without surrounding quotes")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    out.push((tenant_id.clone(), entry.clone(), reason));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    pub fn role_prompts_not_in_tenant_allowlist(&self) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        for (tenant_id, tenant) in &self.config.tenants {
+            for (role_name, role) in &tenant.roles {
+                for prompt in &role.allowed_prompts {
+                    if !tenant.allowed_prompts.iter().any(|tp| tp == prompt) {
+                        out.push((tenant_id.clone(), role_name.clone(), prompt.clone()));
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    pub fn role_resource_prefixes_not_in_tenant_allowlist(&self) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        for (tenant_id, tenant) in &self.config.tenants {
+            for (role_name, role) in &tenant.roles {
+                for prefix in &role.allowed_resource_uri_prefixes {
+                    if !tenant
+                        .allowed_resource_uri_prefixes
+                        .iter()
+                        .any(|tp| tp == prefix)
+                    {
+                        out.push((tenant_id.clone(), role_name.clone(), prefix.clone()));
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
     }
 
     pub fn evaluate_tool_call(
@@ -3120,5 +3378,548 @@ tenants:
             test_engine().tools_with_no_inspector(),
             vec!["delete_record".to_string(), "fetch_inbox".to_string()]
         );
+    }
+
+    fn load_policy_yaml_via_temp_file(yaml: &str) -> Result<PolicyEngine, PolicyError> {
+        let path =
+            std::env::temp_dir().join(format!("ag_policy_unit_test_{}.yaml", uuid::Uuid::new_v4()));
+        std::fs::write(&path, yaml).unwrap();
+        let res = PolicyEngine::from_file(&path);
+        let _ = std::fs::remove_file(&path);
+        res
+    }
+
+    #[test]
+    fn test_duplicate_map_keys_rejected_at_load() {
+        let dup_upstreams = r#"
+version: "1.0"
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+upstreams:
+  default: http://127.0.0.1:8082/mcp
+  default: http://127.0.0.1:8082/mcp
+tools: {}
+tenants: {}
+"#;
+        let err = load_policy_yaml_via_temp_file(dup_upstreams)
+            .err()
+            .expect("duplicate upstream key must fail")
+            .to_string();
+        assert!(
+            err.contains("default") && err.contains("upstreams"),
+            "expected duplicate upstream error naming 'default' and 'upstreams', got: {err}"
+        );
+
+        let dup_tools_override = r#"
+version: "1.0"
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools:
+  query_db:
+    risk: low
+    estimated_tokens: 200
+    inspector: sql_readonly
+  query_db:
+    risk: low
+    estimated_tokens: 200
+    inspector: none
+tenants: {}
+"#;
+        let dup_tools_identical = r#"
+version: "1.0"
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools:
+  read_file:
+    risk: low
+    estimated_tokens: 150
+    inspector: path_jailed
+  read_file:
+    risk: low
+    estimated_tokens: 150
+    inspector: path_jailed
+tenants: {}
+"#;
+        let dup_tools_quoted = r#"
+version: "1.0"
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools:
+  query_db:
+    risk: low
+    estimated_tokens: 200
+    inspector: sql_readonly
+  "query_db":
+    risk: low
+    estimated_tokens: 200
+    inspector: sql_readonly
+tenants: {}
+"#;
+        for (tool_name, yaml) in [
+            ("query_db", dup_tools_override),
+            ("read_file", dup_tools_identical),
+            ("query_db", dup_tools_quoted),
+        ] {
+            let err = load_policy_yaml_via_temp_file(yaml)
+                .err()
+                .expect("duplicate tool key must fail")
+                .to_string();
+            assert!(
+                err.contains(tool_name) && err.contains("tools"),
+                "expected duplicate tool error naming '{tool_name}' and 'tools', got: {err}"
+            );
+        }
+
+        let dup_tenants_override = r#"
+version: "1.0"
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools: {}
+tenants:
+  tenant-a:
+    allowed_sql_tables: [sales]
+    roles: {}
+  tenant-a:
+    allowed_sql_tables: [sales, orders_b]
+    roles: {}
+"#;
+        let dup_tenants_identical = r#"
+version: "1.0"
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools: {}
+tenants:
+  tenant-a:
+    allowed_sql_tables: [sales]
+    roles: {}
+  tenant-a:
+    allowed_sql_tables: [sales]
+    roles: {}
+"#;
+        let dup_tenants_quoted = r#"
+version: "1.0"
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools: {}
+tenants:
+  tenant-a:
+    allowed_sql_tables: [sales]
+    roles: {}
+  "tenant-a":
+    allowed_sql_tables: [sales, orders_b]
+    roles: {}
+"#;
+        for yaml in [
+            dup_tenants_override,
+            dup_tenants_identical,
+            dup_tenants_quoted,
+        ] {
+            let err = load_policy_yaml_via_temp_file(yaml)
+                .err()
+                .expect("duplicate tenant key must fail")
+                .to_string();
+            assert!(
+                err.contains("tenant-a") && err.contains("tenants"),
+                "expected duplicate tenant error naming 'tenant-a' and 'tenants', got: {err}"
+            );
+        }
+
+        let dup_roles = r#"
+version: "1.0"
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools: {}
+tenants:
+  tenant-a:
+    roles:
+      analyst:
+        allowed_tools: []
+      "analyst":
+        allowed_tools: []
+"#;
+        let err = load_policy_yaml_via_temp_file(dup_roles)
+            .err()
+            .expect("duplicate role key must fail")
+            .to_string();
+        assert!(
+            err.contains("analyst") && err.contains("roles"),
+            "expected duplicate role error naming 'analyst' and 'roles', got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_invalid_default_action_version_and_undeclared_role_tools_rejected() {
+        for bad_action in ["allow", "DENY", ""] {
+            let yaml = format!(
+                r#"
+version: "1.0"
+defaults:
+  max_body_bytes: 262144
+  default_action: "{bad_action}"
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools: {{}}
+tenants: {{}}
+"#
+            );
+            let err = load_policy_yaml_via_temp_file(&yaml)
+                .err()
+                .expect("non-deny default_action must fail")
+                .to_string();
+            assert!(
+                err.contains("default_action"),
+                "expected default_action error for '{bad_action}', got: {err}"
+            );
+        }
+
+        for bad_ver in ["2.0", "0.9", ""] {
+            let yaml = format!(
+                r#"
+version: "{bad_ver}"
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools: {{}}
+tenants: {{}}
+"#
+            );
+            let err = load_policy_yaml_via_temp_file(&yaml)
+                .err()
+                .expect("unsupported version must fail")
+                .to_string();
+            assert!(
+                err.contains("version"),
+                "expected version error for '{bad_ver}', got: {err}"
+            );
+        }
+
+        let undeclared_tool = r#"
+version: "1.0"
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools:
+  query_db:
+    risk: low
+    estimated_tokens: 200
+    inspector: sql_readonly
+tenants:
+  tenant-a:
+    roles:
+      analyst:
+        allowed_tools: [query_db, undeclared_tool]
+"#;
+        let err = load_policy_yaml_via_temp_file(undeclared_tool)
+            .err()
+            .expect("undeclared tool in role must fail")
+            .to_string();
+        assert!(
+            err.contains("tenant-a") && err.contains("analyst") && err.contains("undeclared_tool"),
+            "expected undeclared tool error naming tenant, role, and tool, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_empty_allowlist_entries_and_zero_limits_rejected() {
+        for bad_entry in ["\"\"", "\"   \""] {
+            let tenant_cases = [
+                (
+                    "allowed_path_prefixes",
+                    format!("allowed_path_prefixes: [{bad_entry}]"),
+                ),
+                (
+                    "allowed_resource_uri_prefixes",
+                    format!("allowed_resource_uri_prefixes: [{bad_entry}]"),
+                ),
+                ("allowed_prompts", format!("allowed_prompts: [{bad_entry}]")),
+                (
+                    "allowed_email_domains",
+                    format!("allowed_email_domains: [{bad_entry}]"),
+                ),
+                (
+                    "allowed_sql_tables",
+                    format!("allowed_sql_tables: [{bad_entry}]"),
+                ),
+            ];
+            for (field, snippet) in tenant_cases {
+                let yaml = format!(
+                    r#"
+version: "1.0"
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools: {{}}
+tenants:
+  tenant-a:
+    {snippet}
+    roles: {{}}
+"#
+                );
+                let err = load_policy_yaml_via_temp_file(&yaml)
+                    .err()
+                    .expect("empty/whitespace tenant allowlist entry must fail")
+                    .to_string();
+                assert!(
+                    err.contains("tenant-a") && err.contains(field),
+                    "expected error naming tenant-a and {field} for {bad_entry}, got: {err}"
+                );
+            }
+
+            let role_cases = [
+                ("allowed_tools", format!("allowed_tools: [{bad_entry}]")),
+                (
+                    "allowed_resource_uri_prefixes",
+                    format!("allowed_resource_uri_prefixes: [{bad_entry}]"),
+                ),
+                ("allowed_prompts", format!("allowed_prompts: [{bad_entry}]")),
+            ];
+            for (field, snippet) in role_cases {
+                let yaml = format!(
+                    r#"
+version: "1.0"
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools: {{}}
+tenants:
+  tenant-a:
+    roles:
+      analyst:
+        {snippet}
+"#
+                );
+                let err = load_policy_yaml_via_temp_file(&yaml)
+                    .err()
+                    .expect("empty/whitespace role allowlist entry must fail")
+                    .to_string();
+                assert!(
+                    err.contains("tenant-a") && err.contains("analyst") && err.contains(field),
+                    "expected error naming tenant-a, analyst, and {field} for {bad_entry}, got: {err}"
+                );
+            }
+        }
+
+        let default_zero_cases = [
+            (
+                "max_body_bytes",
+                "max_body_bytes: 0\n  default_action: deny\n  rate_limit_per_minute: 60\n  subject_rate_limit_per_minute: 180\n  loop_detection_threshold: 4\n  session_token_budget: 10000\n  subject_token_budget: 30000\n  hitl_ttl_seconds: 300",
+            ),
+            (
+                "rate_limit_per_minute",
+                "max_body_bytes: 262144\n  default_action: deny\n  rate_limit_per_minute: 0\n  subject_rate_limit_per_minute: 180\n  loop_detection_threshold: 4\n  session_token_budget: 10000\n  subject_token_budget: 30000\n  hitl_ttl_seconds: 300",
+            ),
+            (
+                "subject_rate_limit_per_minute",
+                "max_body_bytes: 262144\n  default_action: deny\n  rate_limit_per_minute: 60\n  subject_rate_limit_per_minute: 0\n  loop_detection_threshold: 4\n  session_token_budget: 10000\n  subject_token_budget: 30000\n  hitl_ttl_seconds: 300",
+            ),
+            (
+                "session_token_budget",
+                "max_body_bytes: 262144\n  default_action: deny\n  rate_limit_per_minute: 60\n  subject_rate_limit_per_minute: 180\n  loop_detection_threshold: 4\n  session_token_budget: 0\n  subject_token_budget: 30000\n  hitl_ttl_seconds: 300",
+            ),
+            (
+                "subject_token_budget",
+                "max_body_bytes: 262144\n  default_action: deny\n  rate_limit_per_minute: 60\n  subject_rate_limit_per_minute: 180\n  loop_detection_threshold: 4\n  session_token_budget: 10000\n  subject_token_budget: 0\n  hitl_ttl_seconds: 300",
+            ),
+        ];
+        for (field, defaults_block) in default_zero_cases {
+            let yaml = format!(
+                "version: \"1.0\"\ndefaults:\n  {defaults_block}\ntools: {{}}\ntenants: {{}}\n"
+            );
+            let err = load_policy_yaml_via_temp_file(&yaml)
+                .err()
+                .expect("zero default limit must fail")
+                .to_string();
+            assert!(
+                err.contains(field),
+                "expected error naming {field}, got: {err}"
+            );
+        }
+
+        for field in [
+            "rate_limit_per_minute",
+            "subject_rate_limit_per_minute",
+            "session_token_budget",
+            "subject_token_budget",
+        ] {
+            let yaml = format!(
+                r#"
+version: "1.0"
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools: {{}}
+tenants:
+  tenant-a:
+    {field}: 0
+    roles: {{}}
+"#
+            );
+            let err = load_policy_yaml_via_temp_file(&yaml)
+                .err()
+                .expect("zero tenant limit override must fail")
+                .to_string();
+            assert!(
+                err.contains("tenant-a") && err.contains(field),
+                "expected error naming tenant-a and {field}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_startup_warnings_unmatchable_sql_tables_and_unreachable_role_entries() {
+        let yaml = r#"
+version: "1.0"
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools:
+  query_db:
+    risk: low
+    estimated_tokens: 200
+    inspector: sql_readonly
+tenants:
+  tenant-a:
+    allowed_sql_tables:
+      - sales
+      - Sales
+      - only
+      - " orders_a"
+      - "public."
+      - "\"quoted_tbl\""
+      - "bad--tbl"
+    allowed_prompts:
+      - summarize_sales
+    allowed_resource_uri_prefixes:
+      - file:///data/tenant-a/public
+    roles:
+      analyst:
+        allowed_tools: [query_db]
+        allowed_prompts:
+          - summarize_sales
+          - orphan_prompt
+        allowed_resource_uri_prefixes:
+          - file:///data/tenant-a/public
+          - file:///data/tenant-a/orphan
+"#;
+        let engine = load_policy_yaml_via_temp_file(yaml).unwrap();
+        let bad_tables: Vec<(String, String)> = engine
+            .unmatchable_sql_table_entries()
+            .into_iter()
+            .map(|(t, e, _)| (t, e))
+            .collect();
+        assert_eq!(
+            bad_tables,
+            vec![
+                ("tenant-a".to_string(), " orders_a".to_string()),
+                ("tenant-a".to_string(), "\"quoted_tbl\"".to_string()),
+                ("tenant-a".to_string(), "bad--tbl".to_string()),
+                ("tenant-a".to_string(), "only".to_string()),
+                ("tenant-a".to_string(), "public.".to_string()),
+            ]
+        );
+        assert_eq!(
+            engine.role_prompts_not_in_tenant_allowlist(),
+            vec![(
+                "tenant-a".to_string(),
+                "analyst".to_string(),
+                "orphan_prompt".to_string()
+            )]
+        );
+        assert_eq!(
+            engine.role_resource_prefixes_not_in_tenant_allowlist(),
+            vec![(
+                "tenant-a".to_string(),
+                "analyst".to_string(),
+                "file:///data/tenant-a/orphan".to_string()
+            )]
+        );
+
+        for rel in [
+            "../policies/default.yaml",
+            "../policies/bench.yaml",
+            "../deploy/helm/agent-guard/files/default.yaml",
+        ] {
+            let shipped = PolicyEngine::from_file(rel).unwrap();
+            assert!(
+                shipped.unmatchable_sql_table_entries().is_empty(),
+                "{rel} should have no unmatchable allowed_sql_tables entries"
+            );
+            assert!(
+                shipped.role_prompts_not_in_tenant_allowlist().is_empty(),
+                "{rel} should have no unreachable role prompts"
+            );
+            assert!(
+                shipped
+                    .role_resource_prefixes_not_in_tenant_allowlist()
+                    .is_empty(),
+                "{rel} should have no unreachable role resource prefixes"
+            );
+        }
     }
 }

@@ -144,6 +144,15 @@ networkPolicy:
   `defaults`, `tools.<name>`, `tenants.<name>` and
   `tenants.<name>.roles.<name>`. A typo such as `allowed_sql_table` fails at
   startup.
+- Duplicate keys in any policy map are rejected: `upstreams`, `tools`,
+  `tenants`, and the roles within a tenant.
+- `version` must be `"1.0"`, `defaults.default_action` must be `"deny"`, and
+  every tool in `roles.<name>.allowed_tools` must be declared under `tools`.
+- Empty or whitespace-only entries in any allowlist are rejected.
+- `0` is rejected for `max_body_bytes` in `defaults`, and for
+  `rate_limit_per_minute`, `subject_rate_limit_per_minute`,
+  `session_token_budget` and `subject_token_budget` in `defaults` or a
+  per-tenant override.
 
 #### New denials
 
@@ -178,32 +187,28 @@ The gateway logs a warning at startup for:
 
 - tools with `inspector: none`;
 - tenants whose roles list prompts, resource URI prefixes or `sql_readonly`
-  tools without the matching tenant allowlist.
+  tools without the matching tenant allowlist;
+- `allowed_sql_tables` entries that can never match, for example `only`,
+  leading or trailing whitespace, empty segments, quotes or forbidden SQL
+  characters;
+- role `allowed_prompts` or `allowed_resource_uri_prefixes` entries absent from
+  the tenant's own list.
 
 #### Check a policy before upgrading
 
-From the root of a checkout of the new version, run the gateway against your
-candidate policy and tools lock. The secrets are placeholders, and the Redis and
-JWKS addresses are dummies:
+From the root of a checkout of the new version, check your candidate policy and
+tools lock:
 
 ```bash
-POLICY_PATH="$PWD/my-policy.yaml" \
-TOOLS_LOCK_PATH="$PWD/policies/tools.lock.json" \
-AUDIT_HMAC_SECRET=placeholder \
-HITL_HMAC_SECRET=placeholder \
-REDIS_URL=invalid://dry-run \
-OIDC_JWKS_URL=http://127.0.0.1:1/jwks \
-RUST_LOG=info \
-cargo run --manifest-path gateway/Cargo.toml --bin agent-guard-gateway
+cargo run --manifest-path gateway/Cargo.toml --bin agent-guard-gateway -- --check-policy --policy "$PWD/my-policy.yaml" --tools-lock "$PWD/policies/tools.lock.json"
 ```
 
-The policy is parsed and validated before the Redis connection:
+`--check-policy` validates both files with the same code the gateway runs at
+startup. It does not connect to Redis, JWKS or an upstream, writes no audit log
+and needs no secrets. It prints any startup warnings.
 
-- **Invalid:** the gateway stops with a policy error. Fix it and run again.
-- **Valid:** the gateway fails at the Redis connection, which is expected, as is
-  the JWKS fetch warning. Review any policy warnings logged before the failure.
-
-The exit status is non-zero in both cases, so read the error message.
+- **Valid:** exits `0`. Review any warnings.
+- **Invalid:** exits non-zero. Fix the reported error and run again.
 
 With the chart, pass the updated policy with
 `--set-file policy.defaultYaml=./my-policy.yaml`; the pods roll to load it.

@@ -14,29 +14,80 @@ use agent_guard_gateway::schema_pin::SchemaPinGuard;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .json()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+#[derive(Default)]
+struct CliArgs {
+    check_policy: bool,
+    policy_path: Option<String>,
+    tools_lock_path: Option<String>,
+}
 
-    let cfg = GatewayConfig::from_env()?;
-    let verifier = JwksVerifier::new(
-        cfg.oidc_jwks_url.clone(),
-        cfg.oidc_issuer.clone(),
-        cfg.oidc_audience.clone(),
-        cfg.jwks_cache_ttl_secs,
-        cfg.jwks_refresh_cooldown_secs,
-    );
-    if let Err(e) = verifier.refresh_jwks().await {
-        tracing::warn!(error = %e, "initial JWKS fetch failed; will retry on first request");
+impl CliArgs {
+    fn from_args<I>(args: I) -> Result<Self, Box<dyn std::error::Error>>
+    where
+        I: IntoIterator<Item = String>,
+    {
+        let mut parsed = Self::default();
+        let mut iter = args.into_iter();
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--check-policy" => parsed.check_policy = true,
+                "--policy" => {
+                    let val = iter
+                        .next()
+                        .ok_or_else(|| std::io::Error::other("missing value for --policy"))?;
+                    parsed.policy_path = Some(val);
+                }
+                "--tools-lock" => {
+                    let val = iter
+                        .next()
+                        .ok_or_else(|| std::io::Error::other("missing value for --tools-lock"))?;
+                    parsed.tools_lock_path = Some(val);
+                }
+                _ if arg.starts_with("--policy=") => {
+                    parsed.policy_path = Some(arg["--policy=".len()..].to_string());
+                }
+                _ if arg.starts_with("--tools-lock=") => {
+                    parsed.tools_lock_path = Some(arg["--tools-lock=".len()..].to_string());
+                }
+                _ if arg.starts_with('-') => {
+                    return Err(std::io::Error::other(format!("unknown flag: {arg}")).into());
+                }
+                _ => {
+                    if parsed.policy_path.is_none() {
+                        parsed.policy_path = Some(arg);
+                    } else {
+                        return Err(std::io::Error::other(format!(
+                            "unexpected positional argument: {arg}"
+                        ))
+                        .into());
+                    }
+                }
+            }
+        }
+        if !parsed.check_policy
+            && (parsed.policy_path.is_some() || parsed.tools_lock_path.is_some())
+        {
+            return Err(std::io::Error::other(
+                "--policy and --tools-lock require --check-policy (use POLICY_PATH / TOOLS_LOCK_PATH env vars for server mode)",
+            )
+            .into());
+        }
+        Ok(parsed)
     }
+}
 
-    let schema_pin = SchemaPinGuard::from_file(&cfg.tools_lock_path, cfg.schema_verify_ttl_ms)?;
-    let policy = PolicyEngine::from_file(&cfg.policy_path)?;
+fn validate_startup_files(
+    policy_path: &str,
+    tools_lock_path: &str,
+    schema_verify_ttl_ms: u64,
+) -> Result<(SchemaPinGuard, PolicyEngine), Box<dyn std::error::Error>> {
+    let schema_pin = SchemaPinGuard::from_file(tools_lock_path, schema_verify_ttl_ms)?;
+    let policy = PolicyEngine::from_file(policy_path)?;
+    log_policy_warnings(&policy);
+    Ok((schema_pin, policy))
+}
+
+fn log_policy_warnings(policy: &PolicyEngine) {
     for tenant_id in policy.tenants_with_sql_tool_missing_allowed_tables() {
         tracing::warn!(
             tenant_id = %tenant_id,
@@ -61,6 +112,84 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "tenant roles grant allowed_resource_uri_prefixes but tenant has no allowed_resource_uri_prefixes configured; all resource reads will be denied fail-closed"
         );
     }
+    for (tenant_id, entry, reason) in policy.unmatchable_sql_table_entries() {
+        tracing::warn!(
+            tenant_id = %tenant_id,
+            entry = %entry,
+            reason = %reason,
+            "tenant allowed_sql_tables entry can never match SQL table references"
+        );
+    }
+    for (tenant_id, role, entry) in policy.role_prompts_not_in_tenant_allowlist() {
+        tracing::warn!(
+            tenant_id = %tenant_id,
+            role = %role,
+            entry = %entry,
+            "role allowed_prompts entry is not in tenant allowed_prompts and will be denied"
+        );
+    }
+    for (tenant_id, role, entry) in policy.role_resource_prefixes_not_in_tenant_allowlist() {
+        tracing::warn!(
+            tenant_id = %tenant_id,
+            role = %role,
+            entry = %entry,
+            "role allowed_resource_uri_prefixes entry is not in tenant allowed_resource_uri_prefixes and will be denied"
+        );
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = CliArgs::from_args(std::env::args().skip(1))?;
+    let env_filter = if cli.check_policy {
+        EnvFilter::new("info")
+    } else {
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))
+    };
+    tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(env_filter)
+        .init();
+
+    if cli.check_policy {
+        let policy_path = cli
+            .policy_path
+            .or_else(|| std::env::var("POLICY_PATH").ok().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| "../policies/default.yaml".to_string());
+        let tools_lock_path = cli
+            .tools_lock_path
+            .or_else(|| {
+                std::env::var("TOOLS_LOCK_PATH")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "../policies/tools.lock.json".to_string());
+        validate_startup_files(&policy_path, &tools_lock_path, 250)?;
+        tracing::info!(
+            policy_path = %policy_path,
+            tools_lock_path = %tools_lock_path,
+            "policy and tools lock check passed"
+        );
+        return Ok(());
+    }
+
+    let cfg = GatewayConfig::from_env()?;
+    let verifier = JwksVerifier::new(
+        cfg.oidc_jwks_url.clone(),
+        cfg.oidc_issuer.clone(),
+        cfg.oidc_audience.clone(),
+        cfg.jwks_cache_ttl_secs,
+        cfg.jwks_refresh_cooldown_secs,
+    );
+    if let Err(e) = verifier.refresh_jwks().await {
+        tracing::warn!(error = %e, "initial JWKS fetch failed; will retry on first request");
+    }
+
+    let (schema_pin, policy) = validate_startup_files(
+        &cfg.policy_path,
+        &cfg.tools_lock_path,
+        cfg.schema_verify_ttl_ms,
+    )?;
     let max_body_bytes = cfg.max_body_bytes.min(policy.defaults().max_body_bytes);
 
     let mut merged_routes = policy.configured_upstreams().clone();

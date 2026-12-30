@@ -56,6 +56,10 @@ The gateway now refuses to start when:
 
 - `tools.<name>.inspector` is not exactly `sql_readonly`, `path_jailed`, `outbound_email`, `outbound_exfil` or `none`. A missing, empty, wrong-case or unknown value stops startup with an error naming the tool and the bad value.
 - The policy YAML has an unknown key at any level (top level, `defaults`, `tools.<name>`, `tenants.<name>`, `tenants.<name>.roles.<name>`), so a typo such as `allowed_sql_table` fails.
+- Any policy map has a duplicate key: `upstreams`, `tools`, `tenants`, or the roles within a tenant.
+- `version` is not `"1.0"`, `defaults.default_action` is not `"deny"`, or a tool in `roles.<name>.allowed_tools` is not declared under `tools`.
+- Any allowlist has an empty or whitespace-only entry.
+- `max_body_bytes` in `defaults` is `0`, or `rate_limit_per_minute`, `subject_rate_limit_per_minute`, `session_token_budget` or `subject_token_budget` is `0` in `defaults` or a per-tenant override.
 
 Tenants see new denials when these tenant-level lists are missing or empty, even if their roles list values:
 
@@ -63,22 +67,15 @@ Tenants see new denials when these tenant-level lists are missing or empty, even
 - `allowed_resource_uri_prefixes`: all `resources/read` calls are denied, and `resources/list` and `roots/list` are stripped.
 - `allowed_sql_tables`: every query that reads a real table is denied until you add `allowed_sql_tables` to that tenant's policy. Table-free queries such as `SELECT 1` are still allowed.
 
-The gateway logs startup warnings for tools with `inspector: none`, and for tenants whose roles list prompts, resource URI prefixes or `sql_readonly` tools without the matching tenant allowlist.
+The gateway logs startup warnings for tools with `inspector: none`, and for tenants whose roles list prompts, resource URI prefixes or `sql_readonly` tools without the matching tenant allowlist. They also flag `allowed_sql_tables` entries that can never match (for example `only`, leading or trailing whitespace, empty segments, quotes or forbidden SQL characters), and role `allowed_prompts` or `allowed_resource_uri_prefixes` entries absent from the tenant's own list.
 
 To check a policy before upgrading, run the new version from the repository root against your policy and tools lock:
 
 ```bash
-POLICY_PATH="$PWD/my-policy.yaml" \
-TOOLS_LOCK_PATH="$PWD/policies/tools.lock.json" \
-AUDIT_HMAC_SECRET=placeholder \
-HITL_HMAC_SECRET=placeholder \
-REDIS_URL=invalid://dry-run \
-OIDC_JWKS_URL=http://127.0.0.1:1/jwks \
-RUST_LOG=info \
-cargo run --manifest-path gateway/Cargo.toml --bin agent-guard-gateway
+cargo run --manifest-path gateway/Cargo.toml --bin agent-guard-gateway -- --check-policy --policy "$PWD/my-policy.yaml" --tools-lock "$PWD/policies/tools.lock.json"
 ```
 
-A valid policy gets as far as the Redis connection and fails there, which is expected (as is the JWKS fetch warning); review the warnings logged before it. An invalid policy stops earlier with a policy error. See [the upgrade steps](./deploy/README.md#upgrading-strict-policy-config-now-fails-closed).
+`--check-policy` validates both the policy and the tools lock with the same code the gateway runs at startup. It does not connect to Redis, JWKS or an upstream, writes no audit log and needs no secrets. It prints any startup warnings, and exits `0` if both files are valid and non-zero if not. See [the upgrade steps](./deploy/README.md#upgrading-strict-policy-config-now-fails-closed).
 
 ---
 
