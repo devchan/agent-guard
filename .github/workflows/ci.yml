@@ -37,6 +37,16 @@ jobs:
       - run: uv run ruff check .
       - run: uv run pytest
 
+  sql-diff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gateway
+      - run: make test-sql-diff
+
   e2e-redteam:
     needs: [rust-ci, python-ci]
     runs-on: ubuntu-latest

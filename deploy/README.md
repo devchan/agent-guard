@@ -130,6 +130,31 @@ networkPolicy:
   `networkPolicy.metricsIngress.from`.
 - The example policy no longer has `tenant-bench`.
 
+### Upgrading: empty `allowed_sql_tables` now fails closed
+
+**Breaking change.** A missing or empty `allowed_sql_tables` now fails closed.
+After upgrading, a tenant without it has every query that reads a real table
+denied until you add `allowed_sql_tables` to that tenant's policy. Table-free
+queries such as `SELECT 1` are still allowed.
+
+Before upgrading, add the list to every tenant whose roles can invoke a
+`sql_readonly` tool (`query_db` in the example policy):
+
+```yaml
+tenants:
+  tenant-a:
+    allowed_sql_tables:
+      - sales
+      - orders_a
+```
+
+With the chart, pass the updated policy with
+`--set-file policy.defaultYaml=./my-policy.yaml`; the pods roll to load it.
+
+The gateway logs a startup warning naming any tenant that can invoke a
+`sql_readonly` tool without `allowed_sql_tables`. Check the startup logs after
+upgrading.
+
 ## Upstream Database Least-Privilege Hardening
 
 Gateway SQL AST inspection is **defense-in-depth**. It must never be the sole
