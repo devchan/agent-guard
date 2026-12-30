@@ -267,6 +267,35 @@ impl PolicyEngine {
         &self.config.upstreams
     }
 
+    pub fn tenants_with_sql_tool_missing_allowed_tables(&self) -> Vec<String> {
+        let sql_tools: Vec<&str> = self
+            .config
+            .tools
+            .iter()
+            .filter(|(_, meta)| meta.inspector == "sql_readonly")
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if sql_tools.is_empty() {
+            return Vec::new();
+        }
+        let mut missing: Vec<String> = self
+            .config
+            .tenants
+            .iter()
+            .filter(|(_, tenant)| {
+                tenant.allowed_sql_tables.is_empty()
+                    && tenant.roles.values().any(|role| {
+                        role.allowed_tools
+                            .iter()
+                            .any(|t| sql_tools.contains(&t.as_str()))
+                    })
+            })
+            .map(|(tenant_id, _)| tenant_id.clone())
+            .collect();
+        missing.sort();
+        missing
+    }
+
     pub fn evaluate_tool_call(
         &self,
         auth: &AuthContext,
@@ -1148,7 +1177,7 @@ impl Visitor for ReadOnlyAstVisitor<'_> {
                         }
                     }
                 }
-                if check.is_ok() && !self.allowed_tables.is_empty() {
+                if check.is_ok() {
                     let full_norm = normalize_full_name(name);
                     let is_unqualified = name.0.len() == 1;
                     let base_norm = normalize_ident_base(name);
@@ -1160,14 +1189,20 @@ impl Visitor for ReadOnlyAstVisitor<'_> {
                     } else {
                         let is_cte =
                             is_unqualified && self.cte_aliases.iter().any(|c| c == &base_norm);
-                        let is_allowed = self
-                            .allowed_tables
-                            .iter()
-                            .any(|t| t.eq_ignore_ascii_case(&full_norm) && t == &full_norm);
-                        if !is_cte && !is_allowed {
+                        if !is_cte && self.allowed_tables.is_empty() {
                             check = Err(format!(
-                                "table '{full_norm}' is not in tenant allowed_sql_tables"
+                                "table '{full_norm}' denied: tenant has no allowed_sql_tables configured"
                             ));
+                        } else {
+                            let is_allowed = self
+                                .allowed_tables
+                                .iter()
+                                .any(|t| t.eq_ignore_ascii_case(&full_norm) && t == &full_norm);
+                            if !is_cte && !is_allowed {
+                                check = Err(format!(
+                                    "table '{full_norm}' is not in tenant allowed_sql_tables"
+                                ));
+                            }
                         }
                     }
                 }
@@ -2509,5 +2544,112 @@ mod tests {
                 "expected safe reference SQL to be allowed: {sql}"
             );
         }
+    }
+
+    #[test]
+    fn test_empty_or_missing_allowed_sql_tables_fails_closed() {
+        // Level 1: inspect_sql_readonly with an empty list
+        for sql in [
+            "SELECT * FROM orders_b",
+            "SELECT * FROM pg_catalog.pg_authid",
+            "WITH c AS (SELECT * FROM orders_b) SELECT * FROM c",
+            "WITH orders_b AS (SELECT 1) SELECT * FROM public.orders_b",
+            "SELECT (SELECT count(*) FROM orders_b)",
+        ] {
+            let err = inspect_sql_readonly(sql, &[]).unwrap_err();
+            assert!(
+                err.contains("no allowed_sql_tables configured"),
+                "expected empty-table fail-closed error for `{sql}`, got `{err}`"
+            );
+        }
+        for sql in [
+            "SELECT 1",
+            "WITH cte AS (SELECT 1 AS x) SELECT x FROM cte",
+            "SELECT * FROM (SELECT 1 AS x) sub",
+        ] {
+            assert!(
+                inspect_sql_readonly(sql, &[]).is_ok(),
+                "expected table-free SQL to be allowed with empty list: {sql}"
+            );
+        }
+
+        // Level 2: Policy YAML with allowed_sql_tables omitted vs set to []
+        let yaml = r#"
+version: "1.0"
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools:
+  query_db:
+    risk: low
+    estimated_tokens: 200
+    inspector: sql_readonly
+  read_file:
+    risk: low
+    estimated_tokens: 150
+    inspector: path_jailed
+tenants:
+  tenant-missing:
+    roles:
+      analyst:
+        allowed_tools: [query_db]
+  tenant-empty:
+    allowed_sql_tables: []
+    roles:
+      analyst:
+        allowed_tools: [query_db]
+  tenant-no-sql-tool:
+    roles:
+      analyst:
+        allowed_tools: [read_file]
+  tenant-ok:
+    allowed_sql_tables: [sales]
+    roles:
+      analyst:
+        allowed_tools: [query_db]
+"#;
+        let cfg: PolicyConfig = serde_yaml::from_str(yaml).unwrap();
+        let engine = PolicyEngine::from_config(cfg);
+
+        for tenant_id in ["tenant-missing", "tenant-empty"] {
+            let ctx = auth(tenant_id, "analyst");
+            for sql in [
+                "SELECT * FROM orders_b",
+                "SELECT * FROM pg_catalog.pg_authid",
+            ] {
+                let dec = engine.evaluate_tool_call(&ctx, "query_db", &json!({"sql": sql}));
+                assert!(
+                    !dec.allowed
+                        && dec.rule == "sql_ast_readonly"
+                        && dec.reason.contains("no allowed_sql_tables configured"),
+                    "expected sql_ast_readonly denial for {tenant_id} `{sql}`, got {dec:?}"
+                );
+            }
+            for sql in [
+                "SELECT 1",
+                "WITH cte AS (SELECT 1 AS x) SELECT x FROM cte",
+                "SELECT * FROM (SELECT 1 AS x) sub",
+            ] {
+                let dec = engine.evaluate_tool_call(&ctx, "query_db", &json!({"sql": sql}));
+                assert!(
+                    dec.allowed,
+                    "expected table-free SQL to be allowed for {tenant_id} `{sql}`, got {dec:?}"
+                );
+            }
+        }
+        assert_eq!(
+            engine.tenants_with_sql_tool_missing_allowed_tables(),
+            vec!["tenant-empty".to_string(), "tenant-missing".to_string()]
+        );
+        assert!(
+            test_engine()
+                .tenants_with_sql_tool_missing_allowed_tables()
+                .is_empty(),
+            "expected default.yaml to configure allowed_sql_tables for all SQL-enabled tenants"
+        );
     }
 }

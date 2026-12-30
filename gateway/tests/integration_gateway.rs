@@ -2559,3 +2559,242 @@ async fn test_sql_attribute_notation_bypasses_denied_v3() {
 
     let _ = std::fs::remove_file(&audit_path);
 }
+
+#[tokio::test]
+async fn test_empty_or_missing_allowed_sql_tables_blocks_upstream_v3() {
+    let (priv_pem, pub_pem) = gen_rsa_keys();
+    let mut keys = HashMap::new();
+    keys.insert(
+        "test-kid".to_string(),
+        DecodingKey::from_rsa_pem(pub_pem.as_bytes()).unwrap(),
+    );
+    let verifier = JwksVerifier::from_static_keys(
+        "http://mock-oidc:8081".to_string(),
+        "agent-guard-mcp".to_string(),
+        keys,
+    );
+
+    let captured_sqls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = captured_sqls.clone();
+
+    let upstream_app = Router::new().route(
+        "/mcp",
+        post(move |body_bytes: axum::body::Bytes| {
+            let captured_clone = captured_clone.clone();
+            async move {
+                let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
+                let id = parsed.get("id").cloned().unwrap_or(Value::Null);
+                let method = parsed.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                if method == "tools/call" {
+                    if let Some(sql) = parsed
+                        .get("params")
+                        .and_then(|p| p.get("arguments"))
+                        .and_then(|a| a.get("sql"))
+                        .and_then(|s| s.as_str())
+                    {
+                        captured_clone.lock().await.push(sql.to_string());
+                    }
+                }
+                let body = if method == "tools/list" {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{
+                                "name": "query_db",
+                                "description": "Execute a read-only SQL query against the analytics warehouse.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "sql": {"type": "string", "description": "Read-only SQL SELECT query"}
+                                    },
+                                    "required": ["sql"]
+                                }
+                            }]
+                        }
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"content": [{"type": "text", "text": "UPSTREAM_OK"}]}
+                    })
+                };
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    body.to_string(),
+                )
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+    let upstream_url = format!("http://{upstream_addr}/mcp");
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let schema_pin = SchemaPinGuard::from_file(root.join("policies/tools.lock.json"), 10).unwrap();
+    let policy_yaml = r#"
+version: "1.0"
+defaults:
+  max_body_bytes: 262144
+  default_action: deny
+  rate_limit_per_minute: 60
+  loop_detection_threshold: 4
+  session_token_budget: 10000
+  hitl_ttl_seconds: 300
+tools:
+  query_db:
+    risk: low
+    estimated_tokens: 200
+    inspector: sql_readonly
+tenants:
+  tenant-missing:
+    roles:
+      analyst:
+        allowed_tools: [query_db]
+  tenant-empty:
+    allowed_sql_tables: []
+    roles:
+      analyst:
+        allowed_tools: [query_db]
+"#;
+    let policy = PolicyEngine::from_config(serde_yaml::from_str(policy_yaml).unwrap());
+    let upstream_router = UpstreamRouter::new(upstream_url, HashMap::new());
+    let store = Arc::new(TestMemoryStore::default());
+    let circuit_breaker = CircuitBreaker::new(store.clone());
+    let hitl = HitlGate::new(store, "test-hitl-secret".to_string(), 300);
+    let audit_path = std::env::temp_dir().join(format!(
+        "agent_guard_sql_empty_tables_{}.jsonl",
+        uuid::Uuid::new_v4()
+    ));
+    let audit = AuditLogger::new(
+        &audit_path,
+        "test-audit-secret".to_string(),
+        None,
+        false,
+        "test-gw-v3".to_string(),
+        true,
+    )
+    .unwrap();
+
+    let app = build_router(AppState {
+        verifier,
+        schema_pin,
+        policy,
+        circuit_breaker,
+        hitl,
+        audit,
+        http: reqwest::Client::new(),
+        upstream_router,
+        max_body_bytes: 262_144,
+        cors_allowed_origins: Vec::new(),
+        metrics: MetricsRegistry::new(),
+        metrics_bearer_token: None,
+        metrics_allow_unauthenticated: false,
+    });
+
+    for tenant_id in ["tenant-missing", "tenant-empty"] {
+        let tok = mint(
+            &priv_pem,
+            &format!("user@{tenant_id}.com"),
+            tenant_id,
+            vec!["analyst"],
+        );
+        for (idx, sql) in [
+            "SELECT * FROM orders_b",
+            "SELECT * FROM pg_catalog.pg_authid",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                        .body(Body::from(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": idx + 1,
+                                "method": "tools/call",
+                                "params": {"name": "query_db", "arguments": {"sql": sql}}
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for {tenant_id} `{sql}`"
+            );
+            let j: Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(j["error"]["data"]["rule"], "sql_ast_readonly");
+            assert!(
+                j["error"]["data"]["detail"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("no allowed_sql_tables configured"),
+                "expected detail to mention missing allowed_sql_tables, got {j:?}"
+            );
+        }
+    }
+    assert!(
+        captured_sqls.lock().await.is_empty(),
+        "blocked SQL queries reached upstream!"
+    );
+
+    // Positive control: table-free queries must still work and reach upstream
+    for tenant_id in ["tenant-missing", "tenant-empty"] {
+        let tok = mint(
+            &priv_pem,
+            &format!("user@{tenant_id}.com"),
+            tenant_id,
+            vec!["analyst"],
+        );
+        for (idx, sql) in ["SELECT 1", "WITH cte AS (SELECT 1 AS x) SELECT x FROM cte"]
+            .iter()
+            .enumerate()
+        {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                        .body(Body::from(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 100 + idx,
+                                "method": "tools/call",
+                                "params": {"name": "query_db", "arguments": {"sql": sql}}
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "expected 200 for table-free SQL `{sql}` on {tenant_id}"
+            );
+        }
+    }
+    assert_eq!(captured_sqls.lock().await.len(), 4);
+
+    let _ = std::fs::remove_file(&audit_path);
+}

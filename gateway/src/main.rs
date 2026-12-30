@@ -37,6 +37,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let schema_pin = SchemaPinGuard::from_file(&cfg.tools_lock_path, cfg.schema_verify_ttl_ms)?;
     let policy = PolicyEngine::from_file(&cfg.policy_path)?;
+    for tenant_id in policy.tenants_with_sql_tool_missing_allowed_tables() {
+        tracing::warn!(
+            tenant_id = %tenant_id,
+            "tenant can invoke a sql_readonly tool but has no allowed_sql_tables configured; all table queries will be denied fail-closed"
+        );
+    }
     let max_body_bytes = cfg.max_body_bytes.min(policy.defaults().max_body_bytes);
 
     let mut merged_routes = policy.configured_upstreams().clone();
